@@ -345,6 +345,31 @@ test('convertMarkdownToCourtHtml: phone and fax in a party block become separate
     assert.match(result, /table\.right-info td\.col-2 \{ width: 5em; white-space: nowrap; \}/);
 });
 
+test('convertMarkdownToCourtHtml: several names separated by 、 in a party block stay a party row', () => {
+    // 以前は読点のせいで地の文とみなされ、「• 原告:…」の箇条書きになり、続く被告の行も字下げされた
+    const left = convertMarkdownToCourtHtml('### --左\n令和〇年（ワ）第〇〇号　〇〇請求事件\n- 原告:甲野　太郎、乙野　花子\n- 被告:丙野　三郎\n### --');
+    assert.doesNotMatch(left, /<ul>|<li>/);
+    assert.match(left, /<td class="col-1">原告<\/td>\s*<td class="col-2">甲野　太郎、乙野　花子<\/td>/);
+    assert.match(left, /<td class="col-1">被告<\/td>\s*<td class="col-2">丙野　三郎<\/td>/);
+    assert.equal((left.match(/<table/g) || []).length, 1, 'both rows are in one table');
+    // 名前の列の幅は、並べた名前の長さで測る
+    assert.match(left, /table\.left-info td\.col-2 \{ width: 12em; \}/);
+
+    const right = convertMarkdownToCourtHtml('### --右\n〒100-0001\n東京都千代田区千代田1丁目1番1号\n- 原告:甲野　太郎、乙野　花子\n### --');
+    assert.doesNotMatch(right, /<ul>|<li>/);
+    assert.match(right, /<td class="col-1">原告<\/td>\s*<td class="col-2">甲野　太郎、乙野　花子<\/td>/);
+});
+
+test('convertMarkdownToCourtHtml: colon lines with 、 or 。 outside party blocks, and sentences inside them, stay prose', () => {
+    const body = convertMarkdownToCourtHtml('- 注意：書面は、期日の1週間前までに出す');
+    assert.match(body, /<li>注意：書面は、期日の1週間前までに出す<\/li>/);
+    assert.doesNotMatch(body, /<table/);
+
+    const sentence = convertMarkdownToCourtHtml('### --左\n- 備考:この欄は空けておく。\n### --');
+    assert.match(sentence, /<li>備考:この欄は空けておく。<\/li>/);
+    assert.doesNotMatch(sentence, /<table/);
+});
+
 // ─── 小さい字のブロック（### --小） ─────────────────────────
 
 test('convertMarkdownToCourtHtml: ### --小 wraps the range in div.small and closes it at ### --', () => {

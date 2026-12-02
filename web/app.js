@@ -213,13 +213,13 @@ function convertMarkdownToCourtHtml(markdown) {
         if (tableMatch && headerTableLines.has(lineIdx))
             continue;
         let listTableMatch = trimmed.match(/^[-*] (.*?)[：:](.*)$/);
-        if (isProseColonLine(listTableMatch, 1))
+        if (isProseColonLine(listTableMatch, 1, scanInRight || scanInLeft))
             listTableMatch = null;
         // 当事者欄の連絡先は表に入れないので、列幅の計算からも外す
         if (listTableMatch && (scanInRight || scanInLeft) && isContactLabel(listTableMatch[1]))
             continue;
         let numberedListTableMatch = trimmed.match(/^([0-9０-９]+)[　\s]+(.+?)[：:](.*)$/);
-        if (isProseColonLine(numberedListTableMatch, 2))
+        if (isProseColonLine(numberedListTableMatch, 2, scanInRight || scanInLeft))
             numberedListTableMatch = null;
         if (tableMatch || listTableMatch || numberedListTableMatch) {
             // 証拠説明書テーブルの開始を検出
@@ -594,8 +594,17 @@ function convertMarkdownToCourtHtml(markdown) {
         { level: 7, regex: /^#*\s*(\([a-z]\))[　\s]/ }
     ];
     // 「ラベル：値」型の行だけを表として扱う。読点・句点を含む行は地の文とみなす。
-    function isProseColonLine(m, labelIdx) {
-        return !!(m && /[、。]/.test(m[labelIdx] + (m[labelIdx + 1] || '')));
+    // ただし当事者欄（### --左・### --右 の中）では、「- 原告:甲野　太郎、乙野　花子」のように
+    // 値に読点で複数の名前を並べるので、項目名に読点・句点があるか、値に句点があるときだけ地の文とみなす。
+    // 以前は欄の中でも読点で地の文になり、その行が「• 原告:…」の箇条書きになって崩れ、続く行も字下げされた。
+    function isProseColonLine(m, labelIdx, inPartyBlock = false) {
+        if (!m)
+            return false;
+        const label = m[labelIdx] || '';
+        const value = m[labelIdx + 1] || '';
+        if (inPartyBlock)
+            return /[、。]/.test(label) || /。/.test(value);
+        return /[、。]/.test(label + value);
     }
     // 当事者欄の連絡先（電話・FAX・メール）の項目名か。
     // 当事者欄の項目表に入れると、項目名が「上告人兼上告受理申立人」などの幅まで均等割付され
@@ -745,7 +754,7 @@ function convertMarkdownToCourtHtml(markdown) {
         // テーブル行の処理: |書類名|通数|、- 書類名：通数、1 書類名：通数
         const tableMatch = trimmedLine.match(/^\|(.*)\|$/);
         let listTableMatch = trimmedLine.match(/^[-*] (.*?)[：:](.*)$/);
-        if (isProseColonLine(listTableMatch, 1))
+        if (isProseColonLine(listTableMatch, 1, inRightBlock || inLeftBlock))
             listTableMatch = null;
         // 当事者欄（右寄せ・左寄せ）の電話・FAX等は、項目表に入れず独立した行にする（isContactLabel の注記参照）
         if (listTableMatch && (inRightBlock || inLeftBlock) && isContactLabel(listTableMatch[1])) {
@@ -757,7 +766,7 @@ function convertMarkdownToCourtHtml(markdown) {
             continue;
         }
         let numberedListTableMatch = trimmedLine.match(/^([0-9０-９]+)[　\s]+(.+?)[：:](.*)$/);
-        if (isProseColonLine(numberedListTableMatch, 2))
+        if (isProseColonLine(numberedListTableMatch, 2, inRightBlock || inLeftBlock))
             numberedListTableMatch = null;
         if (tableMatch || listTableMatch || numberedListTableMatch) {
             // セパレーター行（|:---|:---|...）をチェック

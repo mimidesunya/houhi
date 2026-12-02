@@ -94,6 +94,8 @@ table.info td {
     text-align: justify;
     text-align-last: justify;
     min-width: 4em;
+    /* 当事者欄で名前が2行に折り返したとき、資格（原告など）を1行目にそろえる（既定の中央だと2行の間に浮く） */
+    vertical-align: top;
 }
 
 /* 値列（氏名等）は原稿側で字取りするため左揃え。ラベル列の均等割付は維持 */
