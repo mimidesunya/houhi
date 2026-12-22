@@ -135,6 +135,8 @@ function convertMarkdownToCourtHtml(markdown) {
     let tableHasHeader = false;
     let inRightBlock = false;
     let inLeftBlock = false;
+    // 当事者欄で、直前に出したのが連絡先（電話・FAX）の行か。続きが来たら、その行に contact-end を付けて間を取る
+    let contactRunOpen = false;
     let inLandscapeBlock = false;
     let inSmallBlock = false;
     let lastHeader = '';
@@ -622,6 +624,12 @@ function convertMarkdownToCourtHtml(markdown) {
         }
         return null;
     }
+    // 直前に出した連絡先の行（html の最後の行）に contact-end を付ける。その行の下に間を取る（style.css）。
+    // 隣接セレクタ（p.contact + …）は Chrome と Copper で効き方が違ったので、印で決める
+    function markContactEnd() {
+        html = html.replace(/<p class="contact">([^\n]*)<\/p>(\r?\n)$/, '<p class="contact contact-end">$1</p>$2');
+        contactRunOpen = false;
+    }
     // 小さい字のブロック（### --小）を閉じる。開いている表と番号付きの階層を先に閉じる
     const closeSmallBlock = () => {
         let out = '';
@@ -682,6 +690,11 @@ function convertMarkdownToCourtHtml(markdown) {
                     html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
                     lastLevel--;
                 }
+                // 左寄せの欄が連絡先（電話・FAX）で終わるとき、その行に印を付けて、欄の後ろの間をそこで取る（style.css の p.contact-end）。
+                // 左寄せの欄は欄自体に上下の間がない。右寄せの欄は欄の下に間があるので付けない
+                if (inLeftBlock && contactRunOpen)
+                    markContactEnd();
+                contactRunOpen = false;
                 html += '</div>' + nl;
                 inRightBlock = false;
                 inLeftBlock = false;
@@ -759,12 +772,19 @@ function convertMarkdownToCourtHtml(markdown) {
         // 当事者欄（右寄せ・左寄せ）の電話・FAX等は、項目表に入れず独立した行にする（isContactLabel の注記参照）
         if (listTableMatch && (inRightBlock || inLeftBlock) && isContactLabel(listTableMatch[1])) {
             if (inTable) {
+                // 連絡先は氏名の表のすぐ下に置くので、表の下の間は取らず、連絡先の後ろで取る（style.css の table.with-contact）。
+                // 以前は表の下の間が表と電話の間に入り、左寄せの欄では電話・FAX の後ろに間がなく次の欄にくっついた。
+                tableClass += ' with-contact';
                 html += flushTable();
                 inTable = false;
             }
             html += `<p class="contact">${renderInlineMarkdown(listTableMatch[1].trim() + ' ' + listTableMatch[2].trim())}</p>` + nl;
+            contactRunOpen = true;
             continue;
         }
+        // 当事者欄で連絡先の行のあとに次の当事者などが続くとき、連絡先の最後の行の下に間を取る
+        if ((inRightBlock || inLeftBlock) && contactRunOpen)
+            markContactEnd();
         let numberedListTableMatch = trimmedLine.match(/^([0-9０-９]+)[　\s]+(.+?)[：:](.*)$/);
         if (isProseColonLine(numberedListTableMatch, 2, inRightBlock || inLeftBlock))
             numberedListTableMatch = null;
@@ -1063,8 +1083,19 @@ function convertMarkdownToCourtHtml(markdown) {
         const MAX_COL_WIDTH_EM = 38;
         const generateTableStyle = (widths, className) => {
             let css = '';
+            // 項目表（info）の列を合わせた幅。1列目には右に 1.5em の余白（style.css の table.info td:first-child）がある。
+            // 版面より広いと、Copper PDF は nowrap の項目名の列まで縮めて折り返す（「代表者代表取締／役」）。
+            // そのときは最後の列（値）の幅の指定をやめ、残りの幅で値のほうを折り返させる。
+            const lastIndex = widths.length - 1;
+            const isInfo = className !== 'att';
+            const infoTotal = widths.reduce((sum, w, i) => (w ? sum + w + (className === 'right-info' && i === lastIndex ? 0 : 1) : sum), 1.5);
+            const fitLastColumn = isInfo && lastIndex > 0 && infoTotal > MAX_COL_WIDTH_EM;
             widths.forEach((w, i) => {
                 if (w) {
+                    if (fitLastColumn && i === lastIndex) {
+                        css += `table.${className} td.col-${i + 1} { width: auto; white-space: normal; }` + nl;
+                        return;
+                    }
                     // 右寄せの当事者欄の最後の列（氏名）は余裕を足さず、折り返しも止める。
                     // 足すと氏名の右に1字分の空きが出て、住所の行と右端がそろわない。
                     if (className === 'right-info' && i === widths.length - 1 && w <= MAX_COL_WIDTH_EM) {

@@ -244,6 +244,25 @@ hr.separator {
     margin-top: 0;
 }
 
+/* 連絡先が続く表は下の間を取らず、間は連絡先の後ろで取る（court_markdown.ts が with-contact を付ける）。
+   以前は表の下の間が表と電話の間に入り、左寄せの欄は欄自体に上下の間がないので、
+   電話・FAX で終わる欄に次の欄がくっついた（空行を入れても変わらない） */
+table.info.with-contact {
+    margin-bottom: 0;
+}
+
+/* 連絡先の最後の行（court_markdown.ts が contact-end を付ける）の下に、当事者どうしの間を取る。
+   欄の中で次の当事者が続くときと、左寄せの欄が連絡先で終わるときに付く。
+   左寄せは padding で取る（margin だと Copper PDF が欄の終わりの間を落とす）。
+   右寄せの行は display: table で、Copper PDF はその padding を効かせないので margin で取る（右寄せは欄の終わりには付かない） */
+.left p.contact-end {
+    padding-bottom: 1.618em;
+}
+
+.right p.contact-end {
+    margin-bottom: 1.618em;
+}
+
 /* =========================================
    階層リスト (Automatic Numbering)
    ========================================= */

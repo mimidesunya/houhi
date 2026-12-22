@@ -360,6 +360,56 @@ test('convertMarkdownToCourtHtml: several names separated by 、 in a party bloc
     assert.match(right, /<td class="col-1">原告<\/td>\s*<td class="col-2">甲野　太郎、乙野　花子<\/td>/);
 });
 
+test('convertMarkdownToCourtHtml: contact lines sit right under the party table and the gap comes after them', () => {
+    // 報告（2026-12-20）: 電話・FAX で終わる左寄せの欄に、次の左寄せの欄がくっついた。空行を入れても変わらなかった
+    const md = [
+        '### --左',
+        '- 住所:〒100-0001　東京都千代田区千代田1丁目1番1号',
+        '- 送達場所:〒100-0003　東京都千代田区一ツ橋1丁目1番1号（就業場所）',
+        '- 電話:03-0000-0000（直通）',
+        '- FAX:03-0000-0001',
+        '### --',
+        '',
+        '',
+        '### --左',
+        '- 原審債務者:株式会社〇〇',
+        '- 代表者代表取締役:乙野　次郎',
+        '### --',
+    ].join('\n');
+    const html = convertMarkdownToCourtHtml(md);
+    // 連絡先が続く表は下の間を取らない
+    assert.match(html, /<table class="info left-info with-contact">/);
+    // 欄の最後の連絡先の行に印が付き、そこで欄の後ろの間を取る
+    assert.match(html, /<p class="contact">電話 03-0000-0000（直通）<\/p>\s*<p class="contact contact-end">FAX 03-0000-0001<\/p>\s*<\/div>/);
+    // 次の欄の表には連絡先がないので印は付かない
+    assert.match(html, /<table class="info left-info">\s*<tr>\s*<td class="col-1">原審債務者<\/td>/);
+
+    const css = fs.readFileSync(path.join(__dirname, '../src/base/style.css'), 'utf8');
+    assert.match(css, /table\.info\.with-contact \{\s*margin-bottom: 0;/);
+    assert.match(css, /\.left p\.contact-end \{\s*padding-bottom: 1\.618em;/);
+    assert.match(css, /\.right p\.contact-end \{\s*margin-bottom: 1\.618em;/);
+});
+
+test('convertMarkdownToCourtHtml: a party after contact lines in the same block gets the gap; a right block ending with contacts does not', () => {
+    const left = convertMarkdownToCourtHtml('### --左\n- 抗告人:甲野　太郎\n- 電話:03-0000-0000\n- 相手方:株式会社〇〇\n### --');
+    assert.match(left, /<p class="contact contact-end">電話 03-0000-0000<\/p>\s*<table class="info left-info">/);
+
+    const right = convertMarkdownToCourtHtml('### --右\n〒100-0001\n- 抗告人:甲野　太郎\n- 電話:03-0000-0000\n- FAX:03-0000-0001\n〒100-0004\n- 相手方:株式会社〇〇\n- 電話:03-0000-0002\n### --');
+    assert.match(right, /<p class="contact contact-end">FAX 03-0000-0001<\/p>\s*<p>〒100-0004<\/p>/);
+    // 右寄せの欄は欄の下に間があるので、欄の終わりの連絡先には印を付けない
+    assert.match(right, /<p class="contact">電話 03-0000-0002<\/p>\s*<\/div>/);
+});
+
+test('convertMarkdownToCourtHtml: a party table wider than the text block lets the value column wrap, not the label', () => {
+    // Copper PDF は版面より広い表で nowrap の項目名まで縮め、「代表者代表取締／役」と折り返した
+    const html = convertMarkdownToCourtHtml('### --左\n- 代表者代表取締役:乙野　次郎\n- 送達場所:〒100-0003　東京都千代田区一ツ橋1丁目1番1号　一ツ橋ビル5階（就業場所）\n### --');
+    assert.match(html, /table\.left-info td\.col-1 \{ width: 9em; \}/);
+    assert.match(html, /table\.left-info td\.col-2 \{ width: auto; white-space: normal; \}/);
+
+    const narrow = convertMarkdownToCourtHtml('### --左\n- 原告:甲野　太郎\n- 被告:乙野　次郎\n### --');
+    assert.match(narrow, /table\.left-info td\.col-2 \{ width: 6em; \}/);
+});
+
 test('convertMarkdownToCourtHtml: colon lines with 、 or 。 outside party blocks, and sentences inside them, stay prose', () => {
     const body = convertMarkdownToCourtHtml('- 注意：書面は、期日の1週間前までに出す');
     assert.match(body, /<li>注意：書面は、期日の1週間前までに出す<\/li>/);
