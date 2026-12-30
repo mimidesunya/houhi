@@ -84,10 +84,23 @@ async function readPageItems(pdfPath) {
     }
 }
 
+/**
+ * text にかかる字の大きさ。一部の字だけ別のフォントで出る環境では1つの文が何片かに分かれて取れるので、
+ * つないだ文から探し、かかる片の大きさがそろっていることも確かめる。
+ */
 function sizeOf(page, text) {
-    const item = page.items.find(candidate => candidate.text.includes(text));
-    assert.ok(item, `「${text}」が頁にある: ${page.text}`);
-    return item.size;
+    const start = page.text.indexOf(text);
+    assert.ok(start >= 0, `「${text}」が頁にある: ${page.text}`);
+    const end = start + text.length;
+    let position = 0;
+    const sizes = [];
+    for (const item of page.items) {
+        const itemStart = position;
+        position += item.text.length;
+        if (itemStart < end && position > start) sizes.push(item.size);
+    }
+    for (const size of sizes) assertNear(size, sizes[0], `「${text}」の中で大きさがそろう`);
+    return sizes[0];
 }
 
 function assertNear(actual, expected, label) {
