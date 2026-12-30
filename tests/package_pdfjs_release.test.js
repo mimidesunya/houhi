@@ -46,3 +46,28 @@ test('PDF.js release assets: copies every runtime asset required by the pinned v
         assert.ok(fs.statSync(path.join(destinationDir, relativePath)).isDirectory());
     }
 });
+
+test('Windows packager: the node_modules filter keeps the PDF.js files the pinned version loads', () => {
+    const { shouldCopyNodeModule } = require('../scripts/package_windows_release.js');
+    const nodeModules = path.resolve('node_modules');
+    // 上のフォルダから順に、コピーの判定をすべて通るか
+    const isKept = (relativePath) => {
+        const parts = relativePath.split('/');
+        for (let depth = 1; depth <= parts.length; depth++) {
+            const sourcePath = path.join(nodeModules, ...parts.slice(0, depth));
+            const stat = fs.statSync(sourcePath);
+            const entry = { name: parts[depth - 1], isDirectory: () => stat.isDirectory() };
+            if (!shouldCopyNodeModule(sourcePath, '', entry)) return false;
+        }
+        return true;
+    };
+
+    for (const relativePath of requiredFiles) {
+        assert.ok(isKept(`pdfjs-dist/${relativePath.replace(/\\/g, '/')}`), relativePath);
+    }
+    assert.ok(isKept('pdfjs-dist/image_decoders/pdf.image_decoders.mjs'));
+    assert.ok(isKept('pdfjs-dist/cmaps/90ms-RKSJ-H.bcmap'));
+    assert.ok(isKept('pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf'));
+    assert.equal(isKept('pdfjs-dist/legacy/build/pdf.mjs.map'), false);
+    assert.equal(isKept('pdfjs-dist/build/pdf.mjs'), false);
+});

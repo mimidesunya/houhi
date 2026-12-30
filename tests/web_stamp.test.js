@@ -88,7 +88,16 @@ function loadWebStamp() {
         body: { appendChild() {} },
         fonts: undefined,
     };
-    const fakeWindow = { PDFLib, setTimeout, clearTimeout };
+    // 保存用の URL を消すタイマー（src/web/download.ts）が、試験の終わりを待たせないようにする
+    const fakeWindow = {
+        PDFLib,
+        setTimeout: (handler, delay) => {
+            const timer = setTimeout(handler, delay);
+            timer.unref();
+            return timer;
+        },
+        clearTimeout,
+    };
     const fakeURL = {
         createObjectURL(blob) {
             const url = `blob:test-${++blobId}`;
@@ -242,4 +251,34 @@ test('web stamp: a single file is downloaded as a PDF', async () => {
     const [download] = await stamp.run();
     assert.equal(download.name, '乙A1の2_写真.pdf');
     assert.equal(download.blob.type, 'application/pdf');
+});
+
+test('web stamp: outputs that would get the same name are numbered instead of overwriting each other', async () => {
+    const stamp = loadWebStamp();
+    stamp.elements.stampMints.checked = true;
+    stamp.elements.stampMints.dispatch('change');
+    // mints の名前にすると、どちらも「甲001_契約書.pdf」になる
+    stamp.select([
+        await makePdfFile('甲1_契約書.pdf', [A4]),
+        await makePdfFile('甲01_契約書.pdf', [A4, A4]),
+    ]);
+
+    const [download] = await stamp.run();
+    const zip = await readZip(download);
+    const names = zip.getEntries().map(entry => entry.entryName);
+    assert.deepEqual([...names].sort(), ['mints/甲001_契約書-2.pdf', 'mints/甲001_契約書.pdf']);
+    assert.equal(new Set(names).size, names.length);
+    assert.match(stamp.elements.stampLog.value, /同じ名前の出力があるので、「甲001_契約書\.pdf」を「甲001_契約書-2\.pdf」にしました。/);
+    // 2つとも中身が残っている（1頁と2頁）
+    const pageCounts = await Promise.all(names.map(async name => (await PDFDocument.load(zip.readFile(name))).getPageCount()));
+    assert.deepEqual(pageCounts.sort(), [1, 2]);
+});
+
+test('web stamp: the file input is cleared so that the same file can be chosen again', async () => {
+    const stamp = loadWebStamp();
+    const input = stamp.elements.stampFileInput;
+    input.value = 'C:\\fakepath\\甲1_縦.pdf';
+    stamp.select([await makePdfFile('甲1_縦.pdf', [A4])]);
+    assert.equal(input.value, '');
+    assert.match(stamp.elements.stampSummary.textContent, /スタンプ対象 1件/);
 });

@@ -22,7 +22,7 @@
  * - 対象ファイルが 0 件のディレクトリはスキップします。
  *
  * 使い方:
- *   node src/archive_for_ai.js <ディレクトリパス...>
+ *   node dist/src/archive_for_ai.js <ディレクトリパス...>
  */
 import * as fs from 'fs';
 import * as path from 'path';

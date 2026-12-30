@@ -21,8 +21,8 @@
  * - HTTP、UNC、文書フォルダ外の画像は取得・埋め込みしません。
  *
  * 使い方:
- *   node src/convert_to_word.js <入力ファイルパス(.md) ...>
- *   node src/convert_to_word.js --no-open <入力ファイルパス(.md)>
+ *   node dist/src/convert_to_word.js <入力ファイルパス(.md) ...>
+ *   node dist/src/convert_to_word.js --no-open <入力ファイルパス(.md)>
  */
 const fs = require('fs');
 const path = require('path');
@@ -35,7 +35,7 @@ const PROJECT_ROOT = path.dirname(BASE_DIR);
 const DEFAULT_OUTPUT_DIR = path.join(PROJECT_ROOT, 'output');
 
 function printUsage() {
-    console.log('使い方: node src/convert_to_word.js [--no-open] <入力ファイルパス(.md) ...>');
+    console.log('使い方: node dist/src/convert_to_word.js [--no-open] <入力ファイルパス(.md) ...>');
     console.log('引数なしの場合は、クリップボード内のMarkdownをWordへ変換します。');
 }
 

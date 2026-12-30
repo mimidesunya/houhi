@@ -12,7 +12,8 @@
  * 出力:
  * - 入力ファイルがある場合は、原則として入力ファイルと同じ場所に `.pdf` を作成します。
  * - テンプレートやクリップボード入力時は `output/` を使用します。
- * - Markdown から変換する際は一時的に `.html` を生成し、変換後に削除します。
+ * - 変換の途中で使う `.html` は一時フォルダに作り、変換後に消します（入力と同じフォルダの同名の `.html` には触りません）。
+ * - 入力が見つからない・拡張子が違う・変換に失敗したものが1つでもあれば、終了コード 1 で終わります（残りの入力は処理します）。
  *
  * 補足:
  * - 既定では、変換後に PDF を開きません。`--open` を付けると、生成した PDF を既定アプリまたはブラウザで開きます（GUI は `--open` を付けて呼び出します）。
@@ -24,11 +25,12 @@
  *   号証番号の飛び・重複、当事者欄（`### --左`）と差出人欄（`### --右`）の名前の食い違いです。
  *
  * 使い方:
- *   node src/convert_to_pdf.js [--pdf-engine=copper|chrome] [--open] <入力ファイルパス(.html または .md)>
- *   node src/convert_to_pdf.js --chrome <入力ファイルパス>
- *   node src/convert_to_pdf.js --copper <入力ファイルパス>
+ *   node dist/src/convert_to_pdf.js [--pdf-engine=copper|chrome] [--open] <入力ファイルパス(.html または .md)>
+ *   node dist/src/convert_to_pdf.js --chrome <入力ファイルパス>
+ *   node dist/src/convert_to_pdf.js --copper <入力ファイルパス>
  */
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { exec } = require('child_process');
 const clipboardy = require('clipboardy');
@@ -44,11 +46,17 @@ const DEFAULT_TEMPLATE_DIR = path.join(BASE_DIR, 'base');
 const DEFAULT_OUTPUT_DIR = path.join(PROJECT_ROOT, 'output');
 const DEFAULT_MAIN_HTML = 'base.html';
 
+// 字の大きさはここで指定しない。body * に 12pt を指定すると、ルビ（rt の 50%）・小さい字のブロック（### --小）・
+// 送付書の 10.5pt（style.css と court_markdown.ts）より強く、全部 12pt になる。頁番号だけ 12pt に留める
 const CHROME_PAGE_NUMBER_STYLE = `<style data-houhi-page-number-style="chrome">
 html[data-houhi-pdf-engine="chrome"],
 html[data-houhi-pdf-engine="chrome"] body,
 html[data-houhi-pdf-engine="chrome"] body * {
     font-family: "NotoSerifJP-Regular", "MS Mincho", "Hiragino Mincho ProN", serif;
+}
+
+html[data-houhi-pdf-engine="chrome"] .pagedjs_margin-content,
+html[data-houhi-pdf-engine="chrome"] .pagedjs_margin-content * {
     font-size: 12pt;
 }
 
@@ -103,17 +111,6 @@ function applyPdfEngineHtml(htmlContent, engine) {
     return nextContent.replace(/<html\b[^>]*>/i, match => `${match}\n<head>${getPdfEngineHeadMarkup(engine)}\n</head>`);
 }
 
-function writeEngineHtmlCopy(htmlPath, engine, outputDir) {
-    const htmlContent = fs.readFileSync(htmlPath, 'utf-8');
-    const engineHtml = applyPdfEngineHtml(htmlContent, engine);
-    if (engineHtml === htmlContent) {
-        return null;
-    }
-
-    const tempPath = path.join(outputDir, `temp_${engine}_${Date.now()}_${path.basename(htmlPath)}`);
-    fs.writeFileSync(tempPath, engineHtml, 'utf-8');
-    return tempPath;
-}
 
 function wrapMarkdownInHtml(markdownContent, title = "裁判文書", engine = "copper") {
     return `<!DOCTYPE html>
@@ -123,7 +120,6 @@ function wrapMarkdownInHtml(markdownContent, title = "裁判文書", engine = "c
     <title>${title}</title>
     <link rel="stylesheet" href="style.css">
     ${getPdfEngineHeadMarkup(engine)}
-    <script src="court_markdown.js"></script>
 </head>
 <body>
 
@@ -136,9 +132,9 @@ ${markdownContent}
 }
 
 function printUsage() {
-    console.log('使い方: node src/convert_to_pdf.js [--pdf-engine=copper|chrome] [--open] <入力ファイルパス(.html または .md)>');
-    console.log('       node src/convert_to_pdf.js --chrome <入力ファイルパス>');
-    console.log('       node src/convert_to_pdf.js --copper <入力ファイルパス>');
+    console.log('使い方: node dist/src/convert_to_pdf.js [--pdf-engine=copper|chrome] [--open] <入力ファイルパス(.html または .md)>');
+    console.log('       node dist/src/convert_to_pdf.js --chrome <入力ファイルパス>');
+    console.log('       node dist/src/convert_to_pdf.js --copper <入力ファイルパス>');
 }
 
 function parseArgs(args) {
@@ -210,70 +206,60 @@ async function processFile(inputPath, inputText, isHtmlInput, isMarkdownInput, p
     let htmlToConvert = "";
     let resourceDir = DEFAULT_TEMPLATE_DIR;
     let outputPdfPath = "";
-    let filesToDelete = [];
     const pdfEngine = resolvePdfEngine(pdfOptions);
+    // 途中で使う HTML は一時フォルダに作り、変換の成否にかかわらずフォルダごと消す。
+    // 以前は入力と同じフォルダに「入力名.html」で作って消していたので、そこにあった同じ名前の HTML が消え、
+    // 変換に失敗すると作りかけの HTML が残った
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-pdf-work-'));
 
-    if (isHtmlInput) {
-        try {
-            let htmlContent = fs.readFileSync(inputPath, 'utf-8');
+    try {
+        if (isHtmlInput) {
+            // 出力の名前と場所、リソースの基準は、元の入力ファイルで決める（途中の HTML の名前にしない）
+            const baseName = path.basename(inputPath, path.extname(inputPath));
+            const outputDir = (path.dirname(inputPath) === DEFAULT_TEMPLATE_DIR) ? DEFAULT_OUTPUT_DIR : path.dirname(inputPath);
+            outputPdfPath = path.join(outputDir, `${baseName}.pdf`);
+            resourceDir = path.dirname(inputPath);
+            htmlToConvert = inputPath;
+
+            const sourceHtml = fs.readFileSync(inputPath, 'utf-8');
+            let htmlContent = sourceHtml;
             if (htmlContent.includes('<pre')) {
-                const newContent = renderPreTags(htmlContent, path.dirname(inputPath));
-                if (newContent !== htmlContent) {
-                    const tempRenderedPath = path.join(DEFAULT_OUTPUT_DIR, `temp_rendered_${Date.now()}.html`);
-                    fs.writeFileSync(tempRenderedPath, newContent, 'utf-8');
-                    inputPath = tempRenderedPath;
-                    filesToDelete.push(tempRenderedPath);
+                const rendered = renderPreTags(htmlContent, path.dirname(inputPath));
+                if (rendered !== htmlContent) {
+                    htmlContent = rendered;
                     console.log("Markdown (pre) を検出したため、事前レンダリングを行いました。");
                 }
             }
-        } catch (err) {
-            console.error(`HTML読み込み/レンダリングエラー: ${err}`);
-        }
-
-        htmlToConvert = inputPath;
-        resourceDir = path.dirname(inputPath);
-        const baseName = path.basename(inputPath, path.extname(inputPath));
-        const outputDir = (path.dirname(inputPath) === DEFAULT_TEMPLATE_DIR) ? DEFAULT_OUTPUT_DIR : path.dirname(inputPath);
-        outputPdfPath = path.join(outputDir, `${baseName}.pdf`);
-
-        const engineHtmlPath = writeEngineHtmlCopy(htmlToConvert, pdfEngine, DEFAULT_OUTPUT_DIR);
-        if (engineHtmlPath) {
-            htmlToConvert = engineHtmlPath;
-            filesToDelete.push(engineHtmlPath);
-            console.log(`PDFエンジン用HTMLを生成しました (${pdfEngine}): ${engineHtmlPath}`);
-        }
-    } else if (isMarkdownInput) {
-        const titleMatch = inputText.match(/^#\s+(.*)$/m);
-        const title = titleMatch ? titleMatch[1].trim() : "裁判文書";
-        let htmlContent = wrapMarkdownInHtml(inputText, title, pdfEngine);
-
-        const safeTitle = title.replace(/[\\/*?:"<>|]/g, "");
-        const now = new Date();
-        const dateStr = now.toISOString().split('T')[0];
-        const baseFilename = inputPath ? path.basename(inputPath, '.md') : `${dateStr}-${safeTitle}`;
-        const outputDir = inputPath ? path.dirname(inputPath) : DEFAULT_OUTPUT_DIR;
-
-        htmlToConvert = path.join(outputDir, `${baseFilename}.html`);
-        const baseDirForResources = inputPath ? path.dirname(inputPath) : DEFAULT_TEMPLATE_DIR;
-        htmlContent = renderPreTags(htmlContent, baseDirForResources);
-
-        fs.writeFileSync(htmlToConvert, htmlContent, 'utf-8');
-        filesToDelete.push(htmlToConvert);
-        console.log(`HTMLを生成しました: ${htmlToConvert}`);
-        outputPdfPath = path.join(outputDir, `${baseFilename}.pdf`);
-        resourceDir = outputDir;
-    }
-
-    // PDF変換
-    await convertHtmlToPdf(htmlToConvert, outputPdfPath, resourceDir, DEFAULT_TEMPLATE_DIR, pdfOptions);
-
-    // 一時ファイルの削除
-    for (const file of filesToDelete) {
-        try {
-            if (fs.existsSync(file)) {
-                fs.unlinkSync(file);
-                console.log(`一時ファイルを削除しました: ${file}`);
+            htmlContent = applyPdfEngineHtml(htmlContent, pdfEngine);
+            if (htmlContent !== sourceHtml) {
+                htmlToConvert = path.join(workDir, `${baseName}.html`);
+                fs.writeFileSync(htmlToConvert, htmlContent, 'utf-8');
             }
+        } else if (isMarkdownInput) {
+            const titleMatch = inputText.match(/^#\s+(.*)$/m);
+            const title = titleMatch ? titleMatch[1].trim() : "裁判文書";
+            let htmlContent = wrapMarkdownInHtml(inputText, title, pdfEngine);
+
+            const safeTitle = title.replace(/[\\/*?:"<>|]/g, "");
+            const now = new Date();
+            const dateStr = now.toISOString().split('T')[0];
+            const baseFilename = inputPath ? path.basename(inputPath, '.md') : `${dateStr}-${safeTitle}`;
+            const outputDir = inputPath ? path.dirname(inputPath) : DEFAULT_OUTPUT_DIR;
+
+            htmlToConvert = path.join(workDir, `${baseFilename}.html`);
+            const baseDirForResources = inputPath ? path.dirname(inputPath) : DEFAULT_TEMPLATE_DIR;
+            htmlContent = renderPreTags(htmlContent, baseDirForResources);
+
+            fs.writeFileSync(htmlToConvert, htmlContent, 'utf-8');
+            outputPdfPath = path.join(outputDir, `${baseFilename}.pdf`);
+            resourceDir = outputDir;
+        }
+
+        // PDF変換
+        await convertHtmlToPdf(htmlToConvert, outputPdfPath, resourceDir, DEFAULT_TEMPLATE_DIR, pdfOptions);
+    } finally {
+        try {
+            fs.rmSync(workDir, { recursive: true, force: true });
         } catch (err) {
             console.error(`一時ファイル削除エラー: ${err}`);
         }
@@ -314,27 +300,44 @@ async function main() {
     const openOutput = parsed.openOutput;
 
     if (args.length > 0) {
+        // 処理できなかった入力の数。1つでもあれば終了コード 1 にして、呼び出し側（GUI・AI エージェント）に知らせる。
+        // 残りの入力は続けて処理する
+        let failedCount = 0;
         for (const arg of args) {
             const inputPath = path.resolve(arg);
             if (!fs.existsSync(inputPath)) {
                 console.error(`エラー: 入力ファイル ${inputPath} が見つかりません。`);
+                failedCount++;
                 continue;
             }
 
             if (fs.statSync(inputPath).isDirectory()) {
                 console.error(`エラー: ディレクトリが指定されています。ファイルを指定してください: ${inputPath}`);
+                failedCount++;
                 continue;
             }
             
             const ext = path.extname(inputPath).toLowerCase();
-            if (ext === '.html') {
-                await processFile(inputPath, "", true, false, pdfOptions, openOutput);
-            } else if (ext === '.md') {
-                const inputText = fs.readFileSync(inputPath, 'utf-8');
-                await processFile(inputPath, inputText, false, true, pdfOptions, openOutput);
-            } else {
-                console.error(`エラー: .html または .md ファイルを指定してください: ${inputPath}`);
+            try {
+                if (ext === '.html') {
+                    await processFile(inputPath, "", true, false, pdfOptions, openOutput);
+                } else if (ext === '.md') {
+                    const inputText = fs.readFileSync(inputPath, 'utf-8');
+                    await processFile(inputPath, inputText, false, true, pdfOptions, openOutput);
+                } else {
+                    console.error(`エラー: .html または .md ファイルを指定してください: ${inputPath}`);
+                    failedCount++;
+                }
+            } catch (err) {
+                console.error(`エラー: PDF を作成できませんでした: ${inputPath}`);
+                console.error(err instanceof Error ? (err.stack || err.message) : err);
+                failedCount++;
             }
+        }
+        if (failedCount > 0) {
+            console.error(`\n${failedCount} 件の入力を処理できませんでした。`);
+            process.exitCode = 1;
+            return;
         }
     } else {
         // 引数がない場合、クリップボードからHTMLまたはMarkdownを試行
@@ -374,10 +377,14 @@ async function main() {
 }
 
 if (require.main === module) {
-    main();
+    main().catch(err => {
+        console.error(err instanceof Error ? (err.stack || err.message) : err);
+        process.exitCode = 1;
+    });
 }
 
 module.exports = {
+    main,
     parseArgs,
     processFile,
     wrapMarkdownInHtml

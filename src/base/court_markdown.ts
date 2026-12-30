@@ -116,6 +116,92 @@ export function findWesternDatesInEvidenceTables(markdown) {
     return found;
 }
 
+// ---- 行の種類の判定 ----
+// HTML への変換（下の convertMarkdownToCourtHtml）と、Word への変換（src/lib/court_document_model.ts）が
+// 同じものを使う。別々に持つと判定がずれる。
+
+// 番号の階層（第1 → 1 → (1) → ア → (ア) → a → (a)）
+const LEVEL_MARKERS = [
+    { level: 1, regex: /^#*\s*(第[0-9]+)[　\s]/ },
+    { level: 2, regex: /^#*\s*([0-9]+)[　\s]/ },
+    { level: 3, regex: /^#*\s*(\([0-9]+\))[　\s]/ },
+    { level: 4, regex: /^#*\s*([ア-ン])[　\s]/ },
+    { level: 5, regex: /^#*\s*(\([ア-ン]\))[　\s]/ },
+    { level: 6, regex: /^#*\s*([a-z])[　\s]/ },
+    { level: 7, regex: /^#*\s*(\([a-z]\))[　\s]/ }
+];
+
+/**
+ * 行の頭の番号から、階層と番号を返します（番号がなければ null）。
+ */
+export function getLevelInfo(line) {
+    for (const m of LEVEL_MARKERS) {
+        const match = line.match(m.regex);
+        if (match) {
+            return { level: m.level, marker: match[1] };
+        }
+    }
+    return null;
+}
+
+/**
+ * 行が見出しかどうかを調べます。headerText は番号を除いた見出しの文字列（見出しでなければ null）で、
+ * 「## 5 添付書類」も「5 添付書類」も「添付書類」、番号のない「# 送付書」は「送付書」になります。
+ * 列幅の事前走査と本走査がこれを共有する（別々に取ると「## 5 添付書類」の下の表で、附属書類の列幅が項目表のほうへ入る）。
+ */
+export function getHeadingInfo(trimmedLine) {
+    const levelInfo = getLevelInfo(trimmedLine);
+    const isHeader = trimmedLine.startsWith('#');
+    const markerText = levelInfo
+        ? trimmedLine.replace(/^#*\s*/, '').replace(levelInfo.marker, '').trim()
+        : '';
+    const isTocHeading = !!levelInfo && (isHeader || (levelInfo.level <= 2 && !markerText.includes('。') && !/[：:]/.test(markerText)));
+    const headerText = isTocHeading
+        ? markerText
+        : (isHeader ? trimmedLine.replace(/^#+\s*/, '').trim() : null);
+    return { levelInfo, isHeader, markerText, isTocHeading, headerText };
+}
+
+// 「ラベル：値」型の行だけを表として扱う。読点・句点を含む行は地の文とみなす。
+// ただし当事者欄（### --左・### --右 の中）では、「- 原告:甲野　太郎、乙野　花子」のように
+// 値に読点で複数の名前を並べるので、項目名に読点・句点があるか、値に句点があるときだけ地の文とみなす。
+// 以前は欄の中でも読点で地の文になり、その行が「• 原告:…」の箇条書きになって崩れ、続く行も字下げされた。
+export function isProseColonLine(m, labelIdx, inPartyBlock = false) {
+    if (!m) return false;
+    const label = m[labelIdx] || '';
+    const value = m[labelIdx + 1] || '';
+    if (inPartyBlock) return /[、。]/.test(label) || /。/.test(value);
+    return /[、。]/.test(label + value);
+}
+
+// 当事者欄の連絡先（電話・FAX・メール）の項目名か。
+// 当事者欄の項目表に入れると、項目名が「上告人兼上告受理申立人」などの幅まで均等割付され
+// 「電　　　　話」と間延びし、氏名の列も電話番号の幅に引きずられて右端がそろわなくなる。
+// そのため右寄せ・左寄せの欄では、表に入れず独立した行（p.contact）として出す。
+export function isContactLabel(label) {
+    return /^(電話|電話番号|携帯|携帯電話|TEL|Tel|ＴＥＬ|FAX|Fax|ＦＡＸ|ファクシミリ|ファックス|メール|E-?mail|Ｅメール)$/.test(String(label || '').trim());
+}
+
+// 附属書類の体裁（連番＋「1通」の右揃え）で組む見出し。
+// 書面の種類によって「添付書類」「添付資料」とも書かれるため、いずれも同じ扱いにする。
+const ATTACHMENT_HEADERS = ['附属書類', '証拠書類', '添付書類', '添付資料'];
+export function isAttachmentHeader(header) {
+    return ATTACHMENT_HEADERS.includes((header || '').trim());
+}
+
+// 証拠説明書の表の見出し行か（引数は両端の | を除いた行）。
+// 「号証」に加えて「標目」又は「立証趣旨」を含む行だけを証拠説明書の表として扱う。
+// 「甲号証」等の列を持つだけの一般表を証拠説明書と誤認すると、専用の固定列幅が適用されて崩れるため。
+export function isEvidenceHeaderRow(rowText) {
+    const text = String(rowText || '');
+    return text.includes('号証') && (text.includes('標目') || text.includes('立証趣旨'));
+}
+
+// 日付だけの行か（和暦・西暦、数字・漢数字、元年などに対応）
+export function isDateLine(text) {
+    return /^(?:(?:令和|平成|昭和|大正|明治)\s*(?:[0-9０-９]{1,2}|[元〇○一二三四五六七八九十]{1,3})|[0-9０-９]{1,4})\s*年\s*(?:[0-9０-９]{1,2}|[〇○一二三四五六七八九十]{1,3})\s*月\s*(?:[0-9０-９]{1,2}|[元〇○一二三四五六七八九十]{1,3})\s*日$/.test(text);
+}
+
 /**
  * Markdownテキストを裁判文書用のHTMLに変換します。
  */
@@ -152,11 +238,6 @@ export function convertMarkdownToCourtHtml(markdown) {
     const rightColWidths = [];
     const leftColWidths = [];
     const attColWidths = [];
-
-    // 附属書類の体裁（連番＋「1通」の右揃え）で組む見出し。
-    // 書面の種類によって「添付書類」「添付資料」とも書かれるため、いずれも同じ扱いにする。
-    const ATTACHMENT_HEADERS = ['附属書類', '証拠書類', '添付書類', '添付資料'];
-    const isAttachmentHeader = (header) => ATTACHMENT_HEADERS.includes((header || '').trim());
     const defaultColWidths = [];
 
     let scanHeader = '';
@@ -194,12 +275,16 @@ export function convertMarkdownToCourtHtml(markdown) {
             // 改ページマーカー等はヘッダーとして扱わない
             if (/^### --.*--$/.test(trimmed) || trimmed === '### ---' || trimmed === '### -') continue;
 
-            scanHeader = trimmed.replace(/^#*\s*/, '').trim();
-            if (scanHeader === '送付書') {
+            if (trimmed.replace(/^#*\s*/, '').trim() === '送付書') {
                 isSoufusho = true;
             }
         }
-        
+        // 見出しの文字列は本走査（lastHeader）と同じ関数で取る。目次の印は本走査でも見出しにしない
+        if (trimmed !== '### --目次') {
+            const scanHeaderText = getHeadingInfo(trimmed).headerText;
+            if (scanHeaderText !== null) scanHeader = scanHeaderText;
+        }
+
         const tableMatch = trimmed.match(/^\|(.*)\|$/);
         if (tableMatch && headerTableLines.has(lineIdx)) continue;
         let listTableMatch = trimmed.match(/^[-*] (.*?)[：:](.*)$/);
@@ -210,12 +295,8 @@ export function convertMarkdownToCourtHtml(markdown) {
         if (isProseColonLine(numberedListTableMatch, 2, scanInRight || scanInLeft)) numberedListTableMatch = null;
         
         if (tableMatch || listTableMatch || numberedListTableMatch) {
-            // 証拠説明書テーブルの開始を検出
-            // 「号証」に加えて「標目」又は「立証趣旨」を含むヘッダー行だけを
-            // 証拠説明書テーブルとして扱う。「甲号証」等の列を持つだけの一般表を
-            // 証拠説明書と誤認すると、専用の固定列幅が適用されて崩れるため。
-            if (tableMatch && tableMatch[1].includes('号証')
-                && (tableMatch[1].includes('標目') || tableMatch[1].includes('立証趣旨'))) {
+            // 証拠説明書テーブルの開始を検出（isEvidenceHeaderRow の注記参照）
+            if (tableMatch && isEvidenceHeaderRow(tableMatch[1])) {
                 inScanEvidenceTable = true;
             }
             
@@ -546,45 +627,31 @@ export function convertMarkdownToCourtHtml(markdown) {
         return tableHtml;
     };
 
-    const markers = [
-        { level: 1, regex: /^#*\s*(第[0-9]+)[　\s]/ },
-        { level: 2, regex: /^#*\s*([0-9]+)[　\s]/ },
-        { level: 3, regex: /^#*\s*(\([0-9]+\))[　\s]/ },
-        { level: 4, regex: /^#*\s*([ア-ン])[　\s]/ },
-        { level: 5, regex: /^#*\s*(\([ア-ン]\))[　\s]/ },
-        { level: 6, regex: /^#*\s*([a-z])[　\s]/ },
-        { level: 7, regex: /^#*\s*(\([a-z]\))[　\s]/ }
-    ];
+    // 開いている表（項目表・証拠説明書の表）を閉じて、その HTML を返す。
+    // 表でない行と、ブロックの印（### --右・### --左・### --・### --小・### --横・### --縦）の両方から呼ぶ。
+    // 以前はブロックの印が証拠説明書の表を閉じず、表がブロックの中や後ろへずれて出た
+    const flushTables = () => {
+        let out = '';
+        if (inTable) { out += flushTable(); inTable = false; }
+        if (inEvidenceTable) { out += flushEvidenceTable(); inEvidenceTable = false; }
+        return out;
+    };
 
-    // 「ラベル：値」型の行だけを表として扱う。読点・句点を含む行は地の文とみなす。
-    // ただし当事者欄（### --左・### --右 の中）では、「- 原告:甲野　太郎、乙野　花子」のように
-    // 値に読点で複数の名前を並べるので、項目名に読点・句点があるか、値に句点があるときだけ地の文とみなす。
-    // 以前は欄の中でも読点で地の文になり、その行が「• 原告:…」の箇条書きになって崩れ、続く行も字下げされた。
-    function isProseColonLine(m, labelIdx, inPartyBlock = false) {
-        if (!m) return false;
-        const label = m[labelIdx] || '';
-        const value = m[labelIdx + 1] || '';
-        if (inPartyBlock) return /[、。]/.test(label) || /。/.test(value);
-        return /[、。]/.test(label + value);
-    }
+    // 開いている番号付きの階層（<ol>）を、開いた順に持つ。lastLevel は一番内側の階層（開いていなければ 0）。
+    // 「1 …」や「(1) …」で始まる文書は、階層を飛ばして <ol> を1つだけ開く。
+    // 閉じる数を lastLevel で数えると、開いていない階層の分まで </li></ol> が出る
+    const openLevels: number[] = [];
 
-    // 当事者欄の連絡先（電話・FAX・メール）の項目名か。
-    // 当事者欄の項目表に入れると、項目名が「上告人兼上告受理申立人」などの幅まで均等割付され
-    // 「電　　　　話」と間延びし、氏名の列も電話番号の幅に引きずられて右端がそろわなくなる。
-    // そのため右寄せ・左寄せの欄では、表に入れず独立した行（p.contact）として出す。
-    function isContactLabel(label) {
-        return /^(電話|電話番号|携帯|携帯電話|TEL|Tel|ＴＥＬ|FAX|Fax|ＦＡＸ|ファクシミリ|ファックス|メール|E-?mail|Ｅメール)$/.test(String(label || '').trim());
-    }
-
-    function getLevelInfo(line) {
-        for (const m of markers) {
-            const match = line.match(m.regex);
-            if (match) {
-                return { level: m.level, marker: match[1] };
-            }
+    // toLevel より深い階層を閉じて、その HTML を返す（0 なら全部閉じる）
+    const closeLists = (toLevel) => {
+        let out = '';
+        while (openLevels.length > 0 && openLevels[openLevels.length - 1] > toLevel) {
+            const closing = openLevels.pop();
+            out += indent(closing - 1) + '</li>' + nl + indent(closing - 1) + '</ol>' + nl;
         }
-        return null;
-    }
+        lastLevel = openLevels.length > 0 ? openLevels[openLevels.length - 1] : 0;
+        return out;
+    };
 
     // 直前に出した連絡先の行（html の最後の行）に contact-end を付ける。その行の下に間を取る（style.css）。
     // 隣接セレクタ（p.contact + …）は Chrome と Copper で効き方が違ったので、印で決める
@@ -596,12 +663,9 @@ export function convertMarkdownToCourtHtml(markdown) {
     // 小さい字のブロック（### --小）を閉じる。開いている表と番号付きの階層を先に閉じる
     const closeSmallBlock = () => {
         let out = '';
-        if (inTable) { out += flushTable(); inTable = false; }
+        out += flushTables();
         if (inSimpleList) { out += '</ul>' + nl; inSimpleList = false; }
-        while (lastLevel > 0) {
-            out += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-            lastLevel--;
-        }
+        out += closeLists(0);
         out += '</div>' + nl;
         inSmallBlock = false;
         return out;
@@ -613,32 +677,23 @@ export function convertMarkdownToCourtHtml(markdown) {
 
         // 右寄せ・左寄せブロックの開始・終了
         if (trimmedLine === '### --右') {
-            if (inTable) { html += flushTable(); inTable = false; }
-            while (lastLevel > 0) { 
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl; 
-                lastLevel--; 
-            }
+            html += flushTables();
+            html += closeLists(0);
             html += '<div class="right">' + nl;
             inRightBlock = true;
             continue;
         }
         if (trimmedLine === '### --左') {
-            if (inTable) { html += flushTable(); inTable = false; }
-            while (lastLevel > 0) { 
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl; 
-                lastLevel--; 
-            }
+            html += flushTables();
+            html += closeLists(0);
             html += '<div class="left">' + nl;
             inLeftBlock = true;
             continue;
         }
         if (trimmedLine === '### --') {
             if (inRightBlock || inLeftBlock) {
-                if (inTable) { html += flushTable(); inTable = false; }
-                while (lastLevel > 0) {
-                    html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                    lastLevel--;
-                }
+                html += flushTables();
+                html += closeLists(0);
                 // 左寄せの欄が連絡先（電話・FAX）で終わるとき、その行に印を付けて、欄の後ろの間をそこで取る（style.css の p.contact-end）。
                 // 左寄せの欄は欄自体に上下の間がない。右寄せの欄は欄の下に間があるので付けない
                 if (inLeftBlock && contactRunOpen) markContactEnd();
@@ -658,11 +713,8 @@ export function convertMarkdownToCourtHtml(markdown) {
         // 別紙の表や注など、本文（12pt）より小さい字（10.5pt）で組みたい範囲を囲む。
         // 表の列幅は、小さい字で入る字数に合わせて計算する。
         if (trimmedLine === '### --小') {
-            if (inTable) { html += flushTable(); inTable = false; }
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += flushTables();
+            html += closeLists(0);
             if (inSimpleList) { html += '</ul>' + nl; inSimpleList = false; }
             if (!inSmallBlock) {
                 html += '<div class="small">' + nl;
@@ -674,11 +726,8 @@ export function convertMarkdownToCourtHtml(markdown) {
         // 横置きセクションの開始・終了: ### --横 / ### --縦
         // 以降の内容をA4横置きのページ（別紙など）として組む。頁番号は本体からの通し。
         if (trimmedLine === '### --横') {
-            if (inTable) { html += flushTable(); inTable = false; }
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += flushTables();
+            html += closeLists(0);
             // 小さい字のブロックは向きの切り替えをまたがない（閉じ忘れていたらここで閉じる）
             if (inSmallBlock) html += closeSmallBlock();
             if (!inLandscapeBlock) {
@@ -690,11 +739,8 @@ export function convertMarkdownToCourtHtml(markdown) {
         if (trimmedLine === '### --縦') {
             if (inSmallBlock) html += closeSmallBlock();
             if (inLandscapeBlock) {
-                if (inTable) { html += flushTable(); inTable = false; }
-                while (lastLevel > 0) {
-                    html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                    lastLevel--;
-                }
+                html += flushTables();
+                html += closeLists(0);
                 html += '</div>' + nl;
                 inLandscapeBlock = false;
             }
@@ -712,9 +758,8 @@ export function convertMarkdownToCourtHtml(markdown) {
                 // 連絡先は氏名の表のすぐ下に置くので、表の下の間は取らず、連絡先の後ろで取る（style.css の table.with-contact）。
                 // 以前は表の下の間が表と電話の間に入り、左寄せの欄では電話・FAX の後ろに間がなく次の欄にくっついた。
                 tableClass += ' with-contact';
-                html += flushTable();
-                inTable = false;
             }
+            html += flushTables();
             html += `<p class="contact">${renderInlineMarkdown(listTableMatch[1].trim() + ' ' + listTableMatch[2].trim())}</p>` + nl;
             contactRunOpen = true;
             continue;
@@ -733,16 +778,13 @@ export function convertMarkdownToCourtHtml(markdown) {
             }
 
             // ヘッダー行（「号証」＋「標目」又は「立証趣旨」を含む）をチェック
-            const isEvidenceHeader = tableMatch && tableMatch[1].includes('号証')
-                && (tableMatch[1].includes('標目') || tableMatch[1].includes('立証趣旨'));
+            const isEvidenceHeader = tableMatch && isEvidenceHeaderRow(tableMatch[1]);
             
             if (isEvidenceHeader || (inEvidenceTable && tableMatch)) {
-                // 証拠説明書テーブル
+                // 証拠説明書テーブル。項目表が開いていれば先に閉じる（2つの表を同時に開いたままにしない）
                 if (!inEvidenceTable) {
-                    while (lastLevel > 0) {
-                        html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                        lastLevel--;
-                    }
+                    html += flushTables();
+                    html += closeLists(0);
                     inEvidenceTable = true;
                 }
                 
@@ -753,11 +795,9 @@ export function convertMarkdownToCourtHtml(markdown) {
                 
                 continue;
             } else if (!inTable) {
-                // 通常のテーブル（info/att）
-                while (lastLevel > 0) {
-                    html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                    lastLevel--;
-                }
+                // 通常のテーブル（info/att）。証拠説明書の表が開いていれば先に閉じる
+                html += flushTables();
+                html += closeLists(0);
                 tableHasHeader = false;
                 if (numberedListTableMatch || isAttachmentHeader(lastHeader)) {
                     tableClass = 'att';
@@ -781,22 +821,15 @@ export function convertMarkdownToCourtHtml(markdown) {
             }
             tableBuffer.push(cells);
             continue;
-        } else if (inTable) {
-            html += flushTable();
-            inTable = false;
-        } else if (inEvidenceTable) {
-            html += flushEvidenceTable();
-            inEvidenceTable = false;
+        } else {
+            html += flushTables();
         }
 
         // シンプルなリスト形式の処理: * 項目名、- 項目名
         const simpleListMatch = trimmedLine.match(/^[*＊-]\s+(.+)$/);
         if (simpleListMatch) {
             if (!inSimpleList) {
-                while (lastLevel > 0) {
-                    html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                    lastLevel--;
-                }
+                html += closeLists(0);
                 html += '<ul>' + nl;
                 inSimpleList = true;
             }
@@ -812,10 +845,7 @@ export function convertMarkdownToCourtHtml(markdown) {
         const imageMatch = trimmedLine.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
         if (imageMatch) {
             if (inRightBlock || inLeftBlock) {
-                while (lastLevel > 0) {
-                    html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                    lastLevel--;
-                }
+                html += closeLists(0);
                 html += '</div>' + nl;
                 inRightBlock = false;
                 inLeftBlock = false;
@@ -839,18 +869,12 @@ export function convertMarkdownToCourtHtml(markdown) {
         // Copper PDF の cssj:make-toc により、文書内の h1-h6 から目次を生成する
         if (trimmedLine === '### --目次') {
             if (inRightBlock || inLeftBlock) {
-                while (lastLevel > 0) {
-                    html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                    lastLevel--;
-                }
+                html += closeLists(0);
                 html += '</div>' + nl;
                 inRightBlock = false;
                 inLeftBlock = false;
             }
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += closeLists(0);
             html += '<div class="toc-title">目次</div>' + nl;
             html += tocElement + nl;
             continue;
@@ -861,20 +885,14 @@ export function convertMarkdownToCourtHtml(markdown) {
         if (trimmedLine === '### ---') {
             // 右/左ブロック内で使われた場合も安全に閉じる
             if (inRightBlock || inLeftBlock) {
-                while (lastLevel > 0) {
-                    html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                    lastLevel--;
-                }
+                html += closeLists(0);
                 html += '</div>' + nl;
                 inRightBlock = false;
                 inLeftBlock = false;
             }
 
             // リストを閉じて区切り線を挿入
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += closeLists(0);
             html += '<hr class="separator" />' + nl;
             continue;
         }
@@ -886,20 +904,14 @@ export function convertMarkdownToCourtHtml(markdown) {
             const breakText = match ? match[1].trim() : '';
             
             // リストを閉じて改ページを挿入
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += closeLists(0);
             html += (breakText ? `<div class="break">(${renderInlineMarkdown(breakText)})</div>` : '<div class="break"></div>') + nl;
             continue;
         }
 
-        const levelInfo = getLevelInfo(trimmedLine);
-        const isHeader = trimmedLine.startsWith('#');
-        const markerText = levelInfo
-            ? trimmedLine.replace(/^#*\s*/, '').replace(levelInfo.marker, '').trim()
-            : '';
-        const isTocHeading = !!levelInfo && (isHeader || (levelInfo.level <= 2 && !markerText.includes('。') && !/[：:]/.test(markerText)));
+        const { levelInfo, isHeader, markerText, isTocHeading, headerText } = getHeadingInfo(trimmedLine);
+        // 直前の見出しを覚える（下の表を附属書類の体裁で組むかどうかに使う）
+        if (headerText !== null) lastHeader = headerText;
         const liClass = isTocHeading ? ' class="heading-item"' : (levelInfo ? ' class="num-lit"' : '');
         
         let level, text;
@@ -913,8 +925,10 @@ export function convertMarkdownToCourtHtml(markdown) {
             text = trimmedLine.replace(/^#+\s*/, '').trim();
         }
 
-        // 階層の調整
+        // 階層の調整。今より深い階層を先に閉じる。「(1) …」で始めて「第1 …」に上がるときのように、
+        // 閉じた結果どの階層も開いていなければ、下の while がその階層を開く
         let openedNewLevel = false;
+        html += closeLists(level);
         while (lastLevel < level) {
             if (lastLevel === 0) {
                 lastLevel = level;
@@ -924,11 +938,8 @@ export function convertMarkdownToCourtHtml(markdown) {
             // レベルを飛ばして下位リストを開く場合、中間レベルの li は番号を表示しない
             const currentLiClass = lastLevel === level ? liClass : ' class="filler"';
             html += indent(lastLevel - 1) + `<ol class="lvl${lastLevel}">` + nl + indent(lastLevel) + `<li${currentLiClass}>` + nl;
+            openLevels.push(lastLevel);
             openedNewLevel = true;
-        }
-        while (lastLevel > level) {
-            html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-            lastLevel--;
         }
         if (lastLevel === level && levelInfo && !openedNewLevel) {
             // 新しいマーカーがある場合は次の li へ
@@ -938,40 +949,26 @@ export function convertMarkdownToCourtHtml(markdown) {
         const currentIndent = indent(lastLevel + (lastLevel > 0 ? 1 : 0));
 
         if (isTocHeading) {
-            lastHeader = text; // ヘッダテキストを保存
             if (levelInfo) {
                 const tagName = headingTag(levelInfo.level);
                 html += currentIndent + `<${tagName}>${levelInfo.marker}　${renderInlineMarkdown(text)}</${tagName}>` + nl;
             }
         } else if (isHeader) {
-            lastHeader = text; // ヘッダテキストを保存
             // マーカーがないヘッダはリストの外に出し、文書タイトルとして扱う
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += closeLists(0);
             html += `<div class="doc-title">${renderInlineMarkdown(text)}</div>` + nl;
-            lastLevel = 0;
             continue;
         } else if (text === '以上') {
             // 「以上」のみの行は特別扱い（リストを閉じて右寄せ）
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += closeLists(0);
             html += `<div class="end-mark">${renderInlineMarkdown(text)}</div>` + nl;
-            lastLevel = 0;
             continue;
         } else if (text === '記') {
             // 「記」のみの行は特別扱い（リストを閉じてセンタリング）
-            while (lastLevel > 0) {
-                html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-                lastLevel--;
-            }
+            html += closeLists(0);
             html += `<div class="center-mark">${renderInlineMarkdown(text)}</div>` + nl;
-            lastLevel = 0;
             continue;
-        } else if (/^(?:(?:令和|平成|昭和|大正|明治)\s*(?:[0-9０-９]{1,2}|[元〇○一二三四五六七八九十]{1,3})|[0-9０-９]{1,4})\s*年\s*(?:[0-9０-９]{1,2}|[〇○一二三四五六七八九十]{1,3})\s*月\s*(?:[0-9０-９]{1,2}|[元〇○一二三四五六七八九十]{1,3})\s*日$/.test(text)) {
+        } else if (isDateLine(text)) {
             // 日付の識別 (和暦・西暦、数字・漢数字、元年などに対応)
             html += currentIndent + `<div class="date">${renderInlineMarkdown(text)}</div>` + nl;
         } else if (/.*[　\s](?:御中|様)$/.test(text)) {
@@ -988,18 +985,17 @@ export function convertMarkdownToCourtHtml(markdown) {
     }
 
     // 残ったタグを閉じる
-    if (inTable) {
-        html += flushTable();
-    }
-    if (inEvidenceTable) {
-        html += flushEvidenceTable();
-    }
+    html += flushTables();
     if (inSimpleList) {
         html += '</ul>' + nl;
     }
-    while (lastLevel > 0) {
-        html += indent(lastLevel - 1) + '</li>' + nl + indent(lastLevel - 1) + '</ol>' + nl;
-        lastLevel--;
+    html += closeLists(0);
+    // 閉じ忘れた右寄せ・左寄せの欄（### -- がないまま終わった）
+    if (inRightBlock || inLeftBlock) {
+        if (inLeftBlock && contactRunOpen) markContactEnd();
+        html += '</div>' + nl;
+        inRightBlock = false;
+        inLeftBlock = false;
     }
     if (inSmallBlock) {
         html += '</div>' + nl;
@@ -1071,55 +1067,4 @@ export function convertMarkdownToCourtHtml(markdown) {
     }
 
     return styleTag + html;
-}
-
-/**
- * ページ内のすべての <pre> タグを裁判文書形式に変換します。
- */
-async function renderMarkdown() {
-    const preElements = document.querySelectorAll('pre');
-    for (const pre of Array.from(preElements)) {
-        let markdown = pre.textContent;
-        const src = pre.getAttribute('data-src');
-        
-        if (src) {
-            try {
-                const response = await fetch(src);
-                if (response.ok) {
-                    markdown = await response.text();
-                } else {
-                    console.error(`Failed to load markdown from ${src}: ${response.status}`);
-                }
-            } catch (e) {
-                console.error(`Error fetching markdown from ${src}:`, e);
-            }
-        }
-
-        if (!markdown.trim()) continue;
-
-        const html = convertMarkdownToCourtHtml(markdown);
-        
-        // pre要素を変換後のHTMLで置き換える
-        const container = document.createElement('div');
-        container.className = (pre.className ? pre.className + ' ' : '') + 'content-container';
-        container.innerHTML = html;
-        pre.parentNode.replaceChild(container, pre);
-    }
-}
-
-// Node.js環境用のエクスポート
-if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { convertMarkdownToCourtHtml, findWesternDatesInEvidenceTables };
-} else {
-    (window as any).convertMarkdownToCourtHtml = convertMarkdownToCourtHtml;
-    // ブラウザ環境では自動実行
-    (window as any).__houhiMarkdownReady = false;
-    (window as any).__houhiMarkdownPromise = null;
-    document.addEventListener('DOMContentLoaded', () => {
-        const promise = renderMarkdown();
-        (window as any).__houhiMarkdownPromise = promise;
-        promise.finally(() => {
-            (window as any).__houhiMarkdownReady = true;
-        });
-    });
 }

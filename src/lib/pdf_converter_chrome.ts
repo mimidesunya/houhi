@@ -123,9 +123,6 @@ window.PagedConfig.auto = false;
 
     async function runPaged() {
         try {
-            if (window.__houhiMarkdownPromise) {
-                await window.__houhiMarkdownPromise;
-            }
             if (document.fonts && document.fonts.ready) {
                 await document.fonts.ready;
             }
@@ -142,19 +139,12 @@ window.PagedConfig.auto = false;
             await window.PagedPolyfill.preview();
             fillChromeTocPageNumbers();
             showPagedOverflow(document);
-            var pageNumberStyle = document.createElement('style');
-            pageNumberStyle.setAttribute('data-houhi-pagedjs-page-numbers', 'manual');
-            pageNumberStyle.textContent = 'html[data-houhi-pdf-engine="chrome"] body::before { content: none !important; display: none !important; } @page { size: A4; @bottom-center { content: none; } } .pagedjs_pages .pagedjs_margin-bottom .pagedjs_margin-bottom-center .pagedjs_margin-content::after { content: none !important; }';
-            document.head.appendChild(pageNumberStyle);
-            Array.prototype.forEach.call(document.querySelectorAll('.pagedjs_page'), function (page, index) {
-                var footer = page.querySelector('.pagedjs_margin-bottom-center .pagedjs_margin-content');
-                if (footer) {
-                    if (footer.parentElement) {
-                        footer.parentElement.classList.add('hasContent');
-                    }
-                    footer.textContent = '- ' + (index + 1) + ' -';
-                }
-            });
+            applyManualPageNumbers();
+            // 印刷の用紙は A4 にする（頁番号のスタイルと同じく、Paged.js が組んだあとに足す）
+            var pageSizeStyle = document.createElement('style');
+            pageSizeStyle.setAttribute('data-houhi-pagedjs-page-size', 'a4');
+            pageSizeStyle.textContent = '@page { size: A4; }';
+            document.head.appendChild(pageSizeStyle);
             finish(null);
         } catch (error) {
             finish(error);
@@ -593,6 +583,72 @@ async function waitForPagedJs(client, sessionId, timeoutMs = 60000) {
     }
 }
 
+/**
+ * Chrome を終わらせて、プロセスが終わるのを待つ。
+ * 終わる前はプロファイルのファイルを掴んだままで、フォルダを消せない。
+ */
+async function stopChrome(child, client, timeoutMs = 5000) {
+    const hasExited = () => child.exitCode !== null || child.signalCode !== null;
+    const waitForExit = () => new Promise<void>(resolve => {
+        if (hasExited()) {
+            resolve();
+            return;
+        }
+        const onExit = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            child.removeListener('exit', onExit);
+            resolve();
+        }, timeoutMs);
+        child.once('exit', onExit);
+    });
+
+    // まず Chrome 自身に閉じさせる（子プロセスも一緒に終わる）。閉じなければ止める
+    if (client && !hasExited()) {
+        try {
+            await client.send('Browser.close', {}, null, timeoutMs);
+        } catch (_err) {}
+        await waitForExit();
+    }
+    if (client) client.close();
+    if (!hasExited()) {
+        child.kill();
+        await waitForExit();
+    }
+}
+
+/**
+ * Chrome の一時プロファイルを消す。Chrome の子プロセスが少し遅れてファイルを放すので、数回やり直す。
+ */
+function removeChromeProfile(userDataDir) {
+    try {
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (_err) {
+        console.warn(`[警告] Chrome の一時プロファイルを消せませんでした: ${userDataDir}`);
+    }
+}
+
+/**
+ * 横向きの頁（### --横）が入っていたら知らせる。
+ * Chrome では用紙が縦のままになり、右側が切れる。エンジンは勝手に替えない。
+ */
+function warnIfLandscapeForChrome(htmlPath) {
+    let html = '';
+    try {
+        html = fs.readFileSync(htmlPath, 'utf-8');
+    } catch (_err) {
+        return false;
+    }
+    if (!/<[a-z][^>]*\sclass\s*=\s*["'][^"']*\blandscape\b/i.test(html)) {
+        return false;
+    }
+    console.warn('[警告] 横向きの頁（### --横）があります。Chrome エンジンは横向きの頁を正しく組めません（用紙が縦のままになり、右側が切れます）。');
+    console.warn('[警告] この書類は Copper PDF で作ってください（--pdf-engine=copper、GUI では「PDFエンジン」）。');
+    return true;
+}
+
 async function runChromePrintWithPagedJs(chromePath, htmlUrl, outputPath, userDataDir, timeoutMs = 60000) {
     const args = [
         '--headless=new',
@@ -655,8 +711,7 @@ async function runChromePrintWithPagedJs(chromePath, htmlUrl, outputPath, userDa
                 await client.send('Target.closeTarget', { targetId }, null, 5000);
             } catch (_err) {}
         }
-        if (client) client.close();
-        launched.child.kill();
+        await stopChrome(launched.child, client);
     }
 }
 
@@ -667,6 +722,7 @@ async function convertHtmlToPdfWithChrome(htmlPath, outputPath, resourceDir, def
 
     try {
         console.log(`Chrome + Paged.jsでPDFを生成します: ${chromePath}`);
+        warnIfLandscapeForChrome(prepared.htmlPath);
         await runChromePrintWithPagedJs(
             chromePath,
             pathToFileURL(prepared.htmlPath).href,
@@ -680,9 +736,7 @@ async function convertHtmlToPdfWithChrome(htmlPath, outputPath, resourceDir, def
         console.log(`PDFの生成が完了しました: ${outputPath}`);
     } finally {
         prepared.cleanup();
-        try {
-            fs.rmSync(userDataDir, { recursive: true, force: true });
-        } catch (_err) {}
+        removeChromeProfile(userDataDir);
     }
 }
 
@@ -692,5 +746,6 @@ module.exports = {
     injectA4PageSize,
     prepareHtmlForChrome,
     prepareTocPlaceholdersForChrome,
-    resolvePagedPolyfillPath
+    resolvePagedPolyfillPath,
+    warnIfLandscapeForChrome
 };

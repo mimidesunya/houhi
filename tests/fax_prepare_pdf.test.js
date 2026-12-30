@@ -108,7 +108,7 @@ test('computeLuminanceData: computes histogram for black image', () => {
 });
 
 test('computeLuminanceData: detects red ink pixels', () => {
-    // Red pixel: R=200, G=50, B=50 → R - min(G,B) = 150 > 30 && R > 60
+    // Red pixel: R=200, G=50, B=50 → R - max(G,B) = 150 > 30 && R > 60
     const img = makeImageData(2, 2, () => [200, 50, 50, 255]);
     const result = computeLuminanceData(img, 2, 2);
     for (let i = 0; i < 4; i++) {
@@ -375,4 +375,29 @@ test('convertPdfForFax: preserves embedded-font glyphs when rasterizing a PDF', 
         await countNonWhitePixels(outputPath) > 100,
         'embedded-font glyphs must not become a blank page',
     );
+});
+
+test('red ink: yellow markers and yellowed paper stay white, seals turn black', () => {
+    const { isRedInkPixel } = require('../dist/src/fax_prepare_pdf.js');
+    // 朱肉の印影（濃いもの・薄いもの）
+    assert.equal(isRedInkPixel(200, 30, 30), true);
+    assert.equal(isRedInkPixel(235, 120, 110), true);
+    // 黄色のマーカー、黄ばんだ紙、橙がかった地。以前は「赤 − 緑と青の小さい方」で見ていたので黒になっていた
+    assert.equal(isRedInkPixel(255, 255, 0), false);
+    assert.equal(isRedInkPixel(240, 230, 190), false);
+    assert.equal(isRedInkPixel(250, 225, 170), false);
+    // 暗い画素は、もともと輝度で黒になる
+    assert.equal(isRedInkPixel(60, 10, 10), false);
+
+    // 二値化の2つの道（自動・しきい値指定）が同じ判定を使う
+    for (const [color, expected] of [[[255, 255, 0], 255], [[240, 230, 190], 255], [[200, 30, 30], 0]]) {
+        const fixed = makeImageData(4, 4, () => [...color, 255]);
+        toFaxBinary(fixed, 128);
+        assert.equal(fixed.data[0], expected, `toFaxBinary ${color}`);
+
+        // 白い紙に黒い字が少しある頁の中の、色の付いた1画素
+        const auto = makeImageData(8, 8, (x, y) => (x === 3 && y === 3 ? [...color, 255] : (y === 0 ? [0, 0, 0, 255] : [255, 255, 255, 255])));
+        toFaxBinaryAuto(auto, 8, 8);
+        assert.equal(auto.data[(3 * 8 + 3) * 4], expected, `toFaxBinaryAuto ${color}`);
+    }
 });

@@ -21,9 +21,9 @@
  *   送信元アドレスは秒速FAXの「送受信アドレス設定」に登録したものでなければならない）
  *
  * 使い方:
- *   node src/fax_send.js <YYYY-MM-DD-送付書.md> <添付PDF...>
- *   node src/fax_send.js <添付PDF...>              ← 送付書なし（FAX番号を手入力）
- *   node src/fax_send.js --provider=byosoku <...>  ← 設定によらず秒速FAXで送る
+ *   node dist/src/fax_send.js <YYYY-MM-DD-送付書.md> <添付PDF...>
+ *   node dist/src/fax_send.js <添付PDF...>              ← 送付書なし（FAX番号を手入力）
+ *   node dist/src/fax_send.js --provider=byosoku <...>  ← 設定によらず秒速FAXで送る
  *
  * 動作:
  *   1. 送付書.mdをPDF化（送付書がある場合）。設定の PDF エンジン（`pdf.engine`）で組むので、Copper PDF にしていて
@@ -34,7 +34,7 @@
  *      - mfax: {FAX番号}@mfax.jp 宛、件名は送信パスワード
  *      - 秒速FAX: 送信アドレス宛、件名はFAX番号（ハイフンなし）。1通あたり10頁・1MBの上限があるので、
  *        二値化後のPDFを上限内の束に分け、束ごとに1通ずつ送る（受信側には束の数だけFAXが届く）
- *   5. 送信済みメールをIMAPの送信済みフォルダへ保存
+ *   5. 送信済みメールをIMAPの送信済みフォルダへ保存（保存に失敗しても、警告を出して残りの宛先へ送る）
  *
  * 補足:
  * - 送信前に確認プロンプトを表示します。
@@ -42,6 +42,8 @@
  * - 秒速FAXは正常終了の通知がなく、送れなかったときだけエラーメールが届きます。
  * - 秒速FAXは白一色の頁を全面黒にして届けるので、白紙頁があれば送信前に止めます
  *   （mfax では注意の表示だけ）。フォントが埋め込まれていないPDFは文字が描けず白紙になります。
+ * - 設定の不足（雛形の `YOUR_…` のままの値を含む）、送る PDF がない、FAX番号がない、送信の失敗は、終了コード 1 で終わります。
+ *   送信前の確認で取りやめたときは 0 です。
  */
 'use strict';
 
@@ -70,7 +72,6 @@ function wrapMarkdownInHtml(markdownContent, title = '裁判文書') {
     <meta charset="UTF-8">
     <title>${title}</title>
     <link rel="stylesheet" href="style.css">
-    <script src="court_markdown.js"></script>
 </head>
 <body>
 <pre>
@@ -240,14 +241,17 @@ function checkByosokuFromAddress(address) {
 function getFaxSendConfiguration(config, { configPath = null, searchStartDirs = getConfigSearchStartDirs(), provider: providerOverride = null } = {}) {
     const mailConfig = config?.mail;
     const provider = normalizeFaxProvider(providerOverride || config?.fax?.provider);
+    // 空と、雛形（config.template.json）の「YOUR_…」のままの値は、どちらも未設定として扱う。
+    // 以前は雛形の値が通り、二値化と送信前の確認まで進んでから SMTP で失敗していた
     const missing = [];
-    if (!mailConfig?.user) missing.push('mail.user');
-    if (!mailConfig?.password) missing.push('mail.password');
+    if (isUnsetValue(mailConfig?.user)) missing.push('mail.user');
+    if (isUnsetValue(mailConfig?.password)) missing.push('mail.password');
+    if (isUnsetValue(mailConfig?.smtp?.host)) missing.push('mail.smtp.host');
 
     const mfaxConfig = config?.mfax;
     const byosokuConfig = config?.byosokuFax;
     if (provider === 'mfax') {
-        if (!mfaxConfig?.sendPassword) missing.push('mfax.sendPassword');
+        if (isUnsetValue(mfaxConfig?.sendPassword)) missing.push('mfax.sendPassword');
     } else if (isUnsetValue(byosokuConfig?.sendAddress)) {
         missing.push('byosokuFax.sendAddress');
     }
@@ -270,7 +274,7 @@ function getFaxSendConfiguration(config, { configPath = null, searchStartDirs = 
         return {
             provider,
             mailConfig,
-            fromAddress: mfaxConfig.fromAddress || mailConfig.user,
+            fromAddress: isUnsetValue(mfaxConfig.fromAddress) ? mailConfig.user : mfaxConfig.fromAddress,
             sendPassword: mfaxConfig.sendPassword,
         };
     }
@@ -840,8 +844,71 @@ async function saveToSent(rawMessage, mailConfig) {
     }
 }
 
+// ─── メール送信 ───────────────────────────────────────────────
+
+/**
+ * 宛先ごとに FAX 送信用のメールを送り、送ったメールを送信済みフォルダへ保存する（秒速FAXは束ごとに1通ずつ）。
+ * 保存（archive）に失敗しても FAX のメールは送れているので、警告を出して残りの宛先へ進む
+ * （以前は保存の失敗で止まり、後ろの宛先に送られなかった）。保存に失敗した通数を返す。
+ * 送信そのもの（SMTP）の失敗は、そこで止めて例外にする。
+ */
+async function sendFaxMails({ faxNumbers, parts, attachFilename, sendConfiguration, transporter, archive }) {
+    const { mailConfig } = sendConfiguration;
+    let archiveFailures = 0;
+
+    for (let i = 0; i < faxNumbers.length; i++) {
+        const { label, name, number: faxNum } = faxNumbers[i];
+        for (let k = 0; k < parts.length; k++) {
+            const mailOptions = buildFaxMailOptions(sendConfiguration, {
+                faxNumber: faxNum,
+                filename: chunkAttachmentFilename(attachFilename, k, parts.length),
+                content: parts[k].bytes,
+            });
+            const partText = parts.length > 1 ? ` [${k + 1}/${parts.length}通目]` : '';
+            console.log(`[FAX ${i + 1}/${faxNumbers.length}]${partText} ${formatFaxDestination({ label, name })} (${faxNum}) → ${mailOptions.to}`);
+
+            let info;
+            try {
+                info = await transporter.sendMail(mailOptions);
+            } catch (error) {
+                throw toMailServerError(error, {
+                    protocol: 'SMTP',
+                    action: 'FAX送信用メールの送信',
+                    settingPath: 'mail.smtp',
+                    host: mailConfig?.smtp?.host,
+                    port: mailConfig?.smtp?.port,
+                    secure: mailConfig?.smtp?.secure,
+                });
+            }
+            console.log(`[FAX ${i + 1}/${faxNumbers.length}]${partText} 送信完了: ${info.messageId}`);
+
+            // 全件IMAPに保存
+            try {
+                const rawMessage = await new Promise((resolve, reject) => {
+                    const mail = nodemailer.createTransport({ streamTransport: true });
+                    mail.sendMail(mailOptions, (err, info) => {
+                        if (err) return reject(err);
+                        const chunks = [];
+                        info.message.on('data', c => chunks.push(c));
+                        info.message.on('end', () => resolve(Buffer.concat(chunks)));
+                        info.message.on('error', reject);
+                    });
+                });
+                console.log(`[IMAP] 送信済みメールを保存中...`);
+                await archive(rawMessage);
+            } catch (error) {
+                archiveFailures++;
+                console.error(`[警告] 送信済みフォルダへ保存できませんでした（FAX のメールは送信済みです。送り直さないでください）: ${getErrorMessage(error)}`);
+            }
+        }
+    }
+
+    return { archiveFailures };
+}
+
 // ─── メイン ──────────────────────────────────────────────────
 
+// 戻り値は、失敗で終わったら false、送信できた・使い方を出した・利用者が取りやめたら true（終了コードに使う）
 async function main(runtime: any = {}) {
     const args = runtime.args || process.argv.slice(2);
     const loadConfigForSend = runtime.loadConfig || loadConfig;
@@ -855,7 +922,7 @@ async function main(runtime: any = {}) {
         console.log(' ドロップ: YYYY-MM-DD-送付書.md と 送付するPDFをドロップ');
         console.log('           または PDF のみドロップ（FAX番号を手入力）');
         console.log('-------------------------------------------------------');
-        return;
+        return true;
     }
 
     // ─ オプション解析 ─
@@ -877,7 +944,7 @@ async function main(runtime: any = {}) {
 
     if (attachPdfs.length === 0) {
         console.error('[エラー] 送信する PDF ファイルが見つかりません。');
-        return;
+        return false;
     }
     if (attachPdfs.length > 1) {
         console.log(`[FAX] PDF ${attachPdfs.length} 件を指定順に結合します。`);
@@ -911,7 +978,7 @@ async function main(runtime: any = {}) {
         });
     } catch (error) {
         console.error(`[設定エラー] ${getErrorMessage(error)}`);
-        return;
+        return false;
     }
     const { mailConfig, provider } = sendConfiguration;
     console.log(`[FAX] 送信サービス: ${FAX_PROVIDERS[provider]}`);
@@ -931,12 +998,12 @@ async function main(runtime: any = {}) {
         const faxInput = await askPrompt('送信先FAX番号を入力してください（例: 03-1234-5678）');
         if (!faxInput) {
             console.error('[エラー] FAX番号が入力されませんでした。');
-            return;
+            return false;
         }
         const faxNum = faxInput.replace(/[^\d]/g, '');
         if (faxNum.length < 10) {
             console.error(`[エラー] FAX番号が短すぎます: ${faxInput}`);
-            return;
+            return false;
         }
         faxNumbers.push({ label: '手動入力', name: faxInput, number: faxNum });
     } else {
@@ -987,11 +1054,11 @@ async function main(runtime: any = {}) {
         const result: { confirmed: boolean; faxNumbers: any[] } = await askPreviewConfirm(faxNumbers, previewPaths, rawPaths, ditherStatus, blankPagesBeforePreview);
         if (!result.confirmed || result.faxNumbers.length === 0) {
             if (result.confirmed && result.faxNumbers.length === 0) {
-                console.log('[エラー] FAX番号が指定されていません。');
-            } else {
-                console.log('キャンセルしました。');
+                console.error('[エラー] FAX番号が指定されていません。');
+                return false;
             }
-            return;
+            console.log('キャンセルしました。');
+            return true;
         }
         faxNumbers = result.faxNumbers;
 
@@ -1002,7 +1069,7 @@ async function main(runtime: any = {}) {
             if (provider === 'byosoku') {
                 console.error(`[エラー] ${pagesText}が白紙です。秒速FAXは白紙の頁を全面黒にして届けるため、送信を止めました。`);
                 console.error('         フォントが埋め込まれていないPDFは文字が描けず白紙になります。元のPDFを確認し、白紙頁を除くか、PDFを作り直してから送ってください。');
-                return;
+                return false;
             }
             console.log(`[注意] ${pagesText}が白紙です。フォントが埋め込まれていないPDFは文字が描けず白紙になるので、元のPDFを確認してください。`);
         }
@@ -1040,51 +1107,21 @@ async function main(runtime: any = {}) {
         });
 
         // ─ 宛先ごとに個別送信（秒速FAXは束ごとに1通ずつ）─
-        for (let i = 0; i < faxNumbers.length; i++) {
-            const { label, name, number: faxNum } = faxNumbers[i];
-            for (let k = 0; k < parts.length; k++) {
-                const mailOptions = buildFaxMailOptions(sendConfiguration, {
-                    faxNumber: faxNum,
-                    filename: chunkAttachmentFilename(attachFilename, k, parts.length),
-                    content: parts[k].bytes,
-                });
-                const partText = parts.length > 1 ? ` [${k + 1}/${parts.length}通目]` : '';
-                console.log(`[FAX ${i + 1}/${faxNumbers.length}]${partText} ${formatFaxDestination({ label, name })} (${faxNum}) → ${mailOptions.to}`);
-
-                let info;
-                try {
-                    info = await transporter.sendMail(mailOptions);
-                } catch (error) {
-                    throw toMailServerError(error, {
-                        protocol: 'SMTP',
-                        action: 'FAX送信用メールの送信',
-                        settingPath: 'mail.smtp',
-                        host: mailConfig.smtp.host,
-                        port: mailConfig.smtp.port,
-                        secure: mailConfig.smtp.secure,
-                    });
-                }
-                console.log(`[FAX ${i + 1}/${faxNumbers.length}]${partText} 送信完了: ${info.messageId}`);
-
-                // 全件IMAPに保存
-                const rawMessage = await new Promise((resolve, reject) => {
-                    const mail = nodemailer.createTransport({ streamTransport: true });
-                    mail.sendMail(mailOptions, (err, info) => {
-                        if (err) return reject(err);
-                        const chunks = [];
-                        info.message.on('data', c => chunks.push(c));
-                        info.message.on('end', () => resolve(Buffer.concat(chunks)));
-                        info.message.on('error', reject);
-                    });
-                });
-                console.log(`[IMAP] 送信済みメールを保存中...`);
-                await saveToSent(rawMessage, mailConfig);
-            }
-        }
+        const { archiveFailures } = await sendFaxMails({
+            faxNumbers,
+            parts,
+            attachFilename,
+            sendConfiguration,
+            transporter,
+            archive: rawMessage => saveToSent(rawMessage, mailConfig),
+        });
 
         transporter.close();
 
         console.log(`\n✅ FAX送信メールを送りました（${FAX_PROVIDERS[provider]}）。`);
+        if (archiveFailures > 0) {
+            console.log(`   ※ 送信済みフォルダへの保存に ${archiveFailures} 通失敗しました。FAX のメールは送信済みなので、送り直さないでください。`);
+        }
         for (let i = 0; i < faxNumbers.length; i++) {
             const { label, name, number } = faxNumbers[i];
             console.log(`   ${i + 1}. ${formatFaxDestination({ label, name })}  (${number})`);
@@ -1099,6 +1136,7 @@ async function main(runtime: any = {}) {
                 console.log(`     ${i + 1}. ${path.basename(pdfPath)}`);
             });
         }
+        return true;
 
     } finally {
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_e) {}
@@ -1106,8 +1144,8 @@ async function main(runtime: any = {}) {
 }
 
 if (require.main === module) {
-    main().then(() => {
-        process.exit(0);
+    main().then(ok => {
+        process.exit(ok === false ? 1 : 0);
     }).catch(err => {
         console.error(`[エラー] ${err.message}`);
         process.exit(1);
@@ -1135,5 +1173,6 @@ module.exports = {
     formatBlankPagesWarning,
     buildPreviewPayload,
     describeMailServerError,
+    sendFaxMails,
     main,
 };

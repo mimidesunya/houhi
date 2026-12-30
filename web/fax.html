@@ -111,10 +111,13 @@
 
   <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
   <script type="module">
+    // PDF.js の置き場所。fax.js は、CMap・標準フォント・wasm もここから読む（cmaps/、standard_fonts/、wasm/、iccs/）
+    const pdfjsBase = 'https://unpkg.com/pdfjs-dist@5.7.284/';
     try {
-      const pdfjsLib = await import('https://unpkg.com/pdfjs-dist@5.7.284/build/pdf.mjs');
-      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://unpkg.com/pdfjs-dist@5.7.284/build/pdf.worker.mjs';
+      const pdfjsLib = await import(`${pdfjsBase}build/pdf.mjs`);
+      pdfjsLib.GlobalWorkerOptions.workerSrc = `${pdfjsBase}build/pdf.worker.mjs`;
       window.pdfjsLib = pdfjsLib;
+      window.HOUHI_PDFJS_BASE = pdfjsBase;
     } catch (error) {
       console.error('PDF.js の読み込みに失敗しました。', error);
     }

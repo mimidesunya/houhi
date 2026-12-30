@@ -289,14 +289,28 @@ function pageHasContents(page) {
  * 非A4ページをA4サイズに中央配置する。元の頁の表示の向き（/Rotate）は保つ。
  */
 async function ensureA4Pages(pdfBytes) {
+    return (await placeOnA4(await pdf_lib_1.PDFDocument.load(pdfBytes))) || pdfBytes;
+}
+/**
+ * PDF を読み込み、非A4の頁があればA4に載せ直した文書を返す。
+ * 全頁がA4なら、読み込んだ文書をそのまま返す（以前は大きさを調べるためと刷るためとで2回読み込んでいた）。
+ */
+async function loadA4Document(pdfBytes) {
     const srcDoc = await pdf_lib_1.PDFDocument.load(pdfBytes);
+    const resizedBytes = await placeOnA4(srcDoc);
+    return resizedBytes ? pdf_lib_1.PDFDocument.load(resizedBytes) : srcDoc;
+}
+/**
+ * 非A4の頁をA4に載せ直した PDF のバイト列を返す。全頁がA4なら null。
+ */
+async function placeOnA4(srcDoc) {
     const srcPages = srcDoc.getPages();
     const needsResize = srcPages.some(page => {
         const { width, height } = page.getSize();
         return !isA4PageSize(width, height);
     });
     if (!needsResize)
-        return pdfBytes;
+        return null;
     const newDoc = await pdf_lib_1.PDFDocument.create();
     for (let i = 0; i < srcPages.length; i++) {
         const srcPage = srcPages[i];
@@ -447,8 +461,7 @@ function drawOutlinedText(page, text, { x, y, size, outline, font, rotate }) {
 async function stampPdfBytes(inputBytes, evidenceNumber, makePainter, options = {}) {
     const { allPages = false, fontSize = exports.DEFAULT_FONT_SIZE, mints = false, tab = false, tabIndex = 0, tabSteps = exports.DEFAULT_TAB_STEPS } = options;
     const stampText = buildStampText(evidenceNumber, mints);
-    const normalizedPdfBytes = await ensureA4Pages(inputBytes);
-    const pdfDoc = await pdf_lib_1.PDFDocument.load(normalizedPdfBytes);
+    const pdfDoc = await loadA4Document(inputBytes);
     const painter = await makePainter(pdfDoc, stampText);
     const pages = pdfDoc.getPages();
     const pagesToStamp = allPages ? pages : [pages[0]];
@@ -515,9 +528,32 @@ async function mergeStampedPdfBytes(pdfBytesList, { insertBlankPages = true } = 
 }
 
 },
+"src/web/download": function(require, module, exports) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.downloadBytes = downloadBytes;
+// blob の URL を消すまでの時間。すぐ消すと、保存が始まる前に URL が無効になるブラウザがある
+const REVOKE_DELAY_MS = 60000;
+/**
+ * 作ったファイル（PDF・ZIP）をブラウザに保存させる
+ */
+function downloadBytes(filename, bytes, mimeType) {
+    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const url = URL.createObjectURL(new Blob([arrayBuffer], { type: mimeType }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), REVOKE_DELAY_MS);
+}
+
+},
 "src/web/zip": function(require, module, exports) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.makeUniqueZipPaths = makeUniqueZipPaths;
 exports.buildStoredZip = buildStoredZip;
 const crcTable = (() => {
     const table = new Uint32Array(256);
@@ -613,6 +649,35 @@ function makeEndRecord(entryCount, centralDirectorySize, centralDirectoryOffset)
     return record;
 }
 /**
+ * ZIP の中で同じ名前が重ならないよう、2つ目からは拡張子の前に「-2」「-3」…を付けた名前の一覧を返す。
+ * 大文字と小文字だけが違う名前も重なりとして扱う（Windows で展開すると上書きになる）。
+ */
+function makeUniqueZipPaths(paths) {
+    const used = new Set(paths.map(path => path.toLowerCase()));
+    const seen = new Set();
+    return paths.map(path => {
+        const key = path.toLowerCase();
+        if (!seen.has(key)) {
+            seen.add(key);
+            return path;
+        }
+        const slashIndex = path.lastIndexOf('/');
+        const dotIndex = path.lastIndexOf('.');
+        const hasExtension = dotIndex > slashIndex + 1;
+        const stem = hasExtension ? path.slice(0, dotIndex) : path;
+        const extension = hasExtension ? path.slice(dotIndex) : '';
+        for (let number = 2;; number++) {
+            const candidate = `${stem}-${number}${extension}`;
+            const candidateKey = candidate.toLowerCase();
+            if (!used.has(candidateKey)) {
+                used.add(candidateKey);
+                seen.add(candidateKey);
+                return candidate;
+            }
+        }
+    });
+}
+/**
  * 圧縮しない ZIP を作る。date を渡すとすべての項目の日時をそれにする（同じ中身から同じ ZIP を作るとき）。
  */
 function buildStoredZip(entries, options = {}) {
@@ -648,6 +713,7 @@ function buildStoredZip(entries, options = {}) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 const pdf_lib_1 = require("pdf-lib");
+const download_1 = require("./download");
 const zip_1 = require("./zip");
 const stamp_core_1 = require("../lib/stamp_core");
 const STAMP_FONT_FAMILY = '"Noto Sans JP", sans-serif';
@@ -816,19 +882,19 @@ async function processFile(selectedFile, options, tabIndex) {
         pageCount: result.pageCount,
     };
 }
-function makeDownloadBlob(bytes, mimeType) {
-    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    return new Blob([arrayBuffer], { type: mimeType });
-}
-function downloadBytes(filename, bytes, mimeType) {
-    const url = URL.createObjectURL(makeDownloadBlob(bytes, mimeType));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+/**
+ * 出力の名前が重なるとき（「甲1_写真.pdf」と「甲1_写真.jpg」は、どちらも「甲1_写真.pdf」になる）、
+ * ZIP の中で上書きにならないよう、2つ目からは「-2」「-3」…を付ける。結合PDFの名前とも重ねない。
+ */
+function renameDuplicateOutputs(stampedPdfs, mergedName) {
+    const reserved = mergedName ? [mergedName] : [];
+    const names = (0, zip_1.makeUniqueZipPaths)([...reserved, ...stampedPdfs.map(pdf => pdf.filename)]).slice(reserved.length);
+    stampedPdfs.forEach((pdf, index) => {
+        if (names[index] === pdf.filename)
+            return;
+        appendLog(`同じ名前の出力があるので、「${pdf.filename}」を「${names[index]}」にしました。`);
+        pdf.filename = names[index];
+    });
 }
 /**
  * ZIP の名前。mints は `mints_号証一式.zip`、それ以外は番号の種別から（`stamped_号証一式.zip` など）。
@@ -958,8 +1024,11 @@ async function runStamp() {
             }
             setProgress(index + 1, totalSteps);
         }
+        const evidenceNumbers = stampedPdfs.map(pdf => pdf.evidenceNumber);
+        const mergedName = merging ? (0, stamp_core_1.buildCombinedName)(evidenceNumbers, combinedName) : null;
+        renameDuplicateOutputs(stampedPdfs, mergedName);
         if (stampedPdfs.length === 1) {
-            downloadBytes(stampedPdfs[0].filename, stampedPdfs[0].bytes, 'application/pdf');
+            (0, download_1.downloadBytes)(stampedPdfs[0].filename, stampedPdfs[0].bytes, 'application/pdf');
             setProgress(1, 1);
             if (combinedName) {
                 appendLog(`結合PDFは2件以上のときだけ作るので、「${combinedName}」は作りませんでした。`);
@@ -967,16 +1036,14 @@ async function runStamp() {
             setStatus('作成しました。');
             return;
         }
-        const evidenceNumbers = stampedPdfs.map(pdf => pdf.evidenceNumber);
         const zipName = buildZipName(evidenceNumbers, options.mints);
         if (options.mints) {
-            downloadBytes(zipName, buildOutputZip(stampedPdfs, 'mints', null), 'application/zip');
+            (0, download_1.downloadBytes)(zipName, buildOutputZip(stampedPdfs, 'mints', null), 'application/zip');
             setStatus(`作成しました。mints 提出用の${stampedPdfs.length}件を ZIP にまとめました（結合PDFは作りません）。`);
             return;
         }
         const merged = await (0, stamp_core_1.mergeStampedPdfBytes)(stampedPdfs.map(pdf => pdf.bytes), { insertBlankPages: options.insertBlankPages });
-        const mergedName = (0, stamp_core_1.buildCombinedName)(evidenceNumbers, combinedName);
-        downloadBytes(zipName, buildOutputZip(stampedPdfs, 'stamped', { name: mergedName, bytes: merged.bytes }), 'application/zip');
+        (0, download_1.downloadBytes)(zipName, buildOutputZip(stampedPdfs, 'stamped', { name: mergedName, bytes: merged.bytes }), 'application/zip');
         setProgress(totalSteps, totalSteps);
         appendLog(`結合PDF: ${mergedName}（${merged.totalPages}ページ、空白ページ ${merged.blankPages}ページ）`);
         setStatus(`作成しました。${stampedPdfs.length}件と結合PDFを ZIP にまとめました。`);
@@ -995,7 +1062,11 @@ function filesFromInput(fileList) {
 }
 chooseFilesButton.addEventListener('click', () => fileInput.click());
 stampButton.addEventListener('click', runStamp);
-fileInput.addEventListener('change', () => updateSelectedFiles(filesFromInput(fileInput.files)));
+fileInput.addEventListener('change', () => {
+    updateSelectedFiles(filesFromInput(fileInput.files));
+    // 同じファイルを選び直しても change が起きるよう、選択を空に戻す
+    fileInput.value = '';
+});
 mintsCheckbox.addEventListener('change', () => {
     updateOptionAvailability();
     renderSelection();

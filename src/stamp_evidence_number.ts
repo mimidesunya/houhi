@@ -38,12 +38,13 @@
  * - 元の頁の回転（/Rotate）は保ち、番号は表示したときの右上に正立で刷ります。
  *
  * 補足:
- * - ファイルは証拠番号順に自然ソートして処理します。
+ * - ファイルは証拠番号順に自然ソートして、1件ずつ処理します。
  * - 証拠番号を抽出できないファイルは SKIP します。
  * - 複数PDF結合時は、両面印刷向けに必要な空白ページを補います。
+ * - スタンプや結合に失敗したファイルがあるとき、スタンプできたファイルが1件もないときは、終了コード 1 で終わります。
  *
  * 使い方:
- *   node src/stamp_evidence_number.js <PDF/画像ファイルパス...>
+ *   node dist/src/stamp_evidence_number.js <PDF/画像ファイルパス...>
  *
  * オプション:
  *   --all-pages   全ページにスタンプ（デフォルトは1ページ目のみ）
@@ -127,6 +128,14 @@ async function convertImageToPdf(imagePath) {
 }
 
 /**
+ * --font-size の値を数にする。正の数でなければ null。
+ */
+function parseFontSize(value) {
+    const size = parseFloat(String(value ?? ''));
+    return Number.isFinite(size) && size > 0 ? size : null;
+}
+
+/**
  * 個別に出力するPDFのファイル名。拡張子を .pdf にし、mints ではファイル名の先頭の号証を mints 表記に置き換える。
  */
 function buildOutputFilename(filename, evidenceNumber, mints = false) {
@@ -179,7 +188,12 @@ async function main() {
     let fontSize = DEFAULT_FONT_SIZE;
     const fontSizeIdx = args.indexOf('--font-size');
     if (fontSizeIdx !== -1 && args[fontSizeIdx + 1]) {
-        fontSize = parseInt(args[fontSizeIdx + 1], 10);
+        fontSize = parseFontSize(args[fontSizeIdx + 1]);
+        if (fontSize === null) {
+            // 数でない値をそのまま使うと NaN になり、番号の位置も大きさも決まらない
+            console.error(`エラー: --font-size には正の数を指定してください（指定: ${args[fontSizeIdx + 1]}）。`);
+            process.exit(1);
+        }
     }
     let tabSteps = DEFAULT_TAB_STEPS;
     const tabStepsIdx = args.indexOf('--tab-steps');
@@ -258,10 +272,12 @@ async function main() {
 
     let okCount = 0;
     let errCount = 0;
+    let mergeFailed = false;
     const stampedList = []; // 結合用にスタンプ済みPDFバイト列を保持
 
-    // 並列処理に変更
-    const tasks = sortedPaths.map(async (filePath) => {
+    // 1件ずつ処理する。以前は全ファイルを同時に読み込んで処理していたので、件数が多いとメモリを使い切った
+    // （PDF の処理は CPU の仕事なので、同時に進めても速くならない）
+    const processOne = async (filePath) => {
         const filename = path.basename(filePath);
         const evidenceNum = extractEvidenceNumber(filename);
 
@@ -302,13 +318,10 @@ async function main() {
             console.error(`  エラー ${filename}: ${err.message}`);
             return { success: false };
         }
-    });
+    };
 
-    // 全ての処理が終わるのを待つ
-    const results = await Promise.all(tasks);
-
-    // 結果を集計（Promise.allは順序を保持するのでソート順は維持される）
-    for (const res of results) {
+    for (const filePath of sortedPaths) {
+        const res: any = await processOne(filePath);
         if (!res) continue; // SKIP
         if (res.success) {
             stampedList.push({ bytes: res.bytes, evidenceNum: res.evidenceNum });
@@ -337,11 +350,20 @@ async function main() {
             console.log(`  出力: ${mergedPath}`);
         } catch (err) {
             console.error(`  結合エラー: ${err.message}`);
+            mergeFailed = true;
         }
     }
 
     if (okCount > 0) {
         console.log(`\n出力先: ${outputDir}`);
+    }
+
+    // 失敗したファイルがある・1件もスタンプできなかった・結合に失敗したときは、終了コードで知らせる
+    if (errCount > 0 || mergeFailed || okCount === 0) {
+        if (okCount === 0 && errCount === 0) {
+            console.error('エラー: 証拠番号のあるファイルが1件もありませんでした（ファイル名の先頭を「甲1_」「資料1_」のようにしてください）。');
+        }
+        process.exitCode = 1;
     }
 }
 
@@ -360,6 +382,7 @@ module.exports = {
     buildStampText,
     naturalSortKey,
     buildOutputFilename,
+    parseFontSize,
     normalizeCombinedName,
     buildCombinedName,
     isImageFile,

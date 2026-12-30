@@ -6,12 +6,14 @@ const srcDir = path.join(repoRoot, 'src');
 const outputPath = path.join(repoRoot, 'docs', 'ツール詳細.md');
 
 const DISPLAY_NAMES = {
+    address_label: '宛名ラベル',
     archive_for_ai: 'AIアーカイブ',
     convert_to_pdf: 'PDF変換',
     convert_to_word: 'Word変換',
     fax_prepare_pdf: 'FAX PDF化',
     fax_send: 'mfax FAX送信',
-    stamp_evidence_number: '号証スタンプ'
+    stamp_evidence_number: '号証スタンプ',
+    transcribe_audio: '音声認識'
 };
 
 const ORDER = [

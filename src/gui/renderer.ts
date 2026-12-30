@@ -378,6 +378,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const result = await window.electronAPI.executeScript(currentScript, orderedFilePaths, options);
             if (result.success) {
                 log('処理が正常に完了しました。', 'success');
+            } else if (result.cancelled) {
+                log('コンソールの窓を閉じたので、処理を止めました。', 'error');
             } else {
                 log(`処理失敗 (コード: ${result.code})`, 'error');
             }
@@ -522,10 +524,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     window.electronAPI.onLog((msg) => {
         log(msg);
-    });
-
-    window.electronAPI.onError((msg) => {
-        log(msg, 'error');
     });
 
     function log(message, type = 'normal') {

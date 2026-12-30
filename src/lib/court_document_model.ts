@@ -1,3 +1,12 @@
+// 行の見分け方は HTML 側（court_markdown.ts）と同じ関数を使う。別々に持つと、Word だけ組み方がずれる
+import {
+    getHeadingInfo,
+    isAttachmentHeader,
+    isDateLine,
+    isEvidenceHeaderRow,
+    isProseColonLine
+} from '../base/court_markdown';
+
 export type CourtTextRun = {
     type: 'text';
     text: string;
@@ -108,24 +117,6 @@ function stripHtmlComments(markdown: string) {
     return String(markdown || '').replace(/<!--[\s\S]*?-->/g, '');
 }
 
-function getLevelInfo(line: string) {
-    const markers = [
-        { level: 1, regex: /^#*\s*(第[0-9０-９]+)[　\s]/ },
-        { level: 2, regex: /^#*\s*([0-9０-９]+)[　\s]/ },
-        { level: 3, regex: /^#*\s*(\([0-9０-９]+\))[　\s]/ },
-        { level: 4, regex: /^#*\s*([ア-ン])[　\s]/ },
-        { level: 5, regex: /^#*\s*(\([ア-ン]\))[　\s]/ },
-        { level: 6, regex: /^#*\s*([a-z])[　\s]/i },
-        { level: 7, regex: /^#*\s*(\([a-z]\))[　\s]/i }
-    ];
-
-    for (const marker of markers) {
-        const match = line.match(marker.regex);
-        if (match) return { level: marker.level, marker: match[1] };
-    }
-    return null;
-}
-
 function paragraph(
     text: string,
     options: Omit<CourtParagraphBlock, 'type' | 'runs'> = {}
@@ -150,8 +141,19 @@ function isPipeSeparator(line: string) {
     return /^\|[\s|:-]+\|$/.test(trimmed);
 }
 
-function isDateLine(text: string) {
-    return /^(?:(?:令和|平成|昭和|大正|明治)\s*(?:[0-9０-９]{1,2}|[元〇○一二三四五六七八九十]{1,3})|[0-9０-９]{1,4})\s*年\s*(?:[0-9０-９]{1,2}|[〇○一二三四五六七八九十]{1,3})\s*月\s*(?:[0-9０-９]{1,2}|[元〇○一二三四五六七八九十]{1,3})\s*日$/.test(text);
+/**
+ * 「- 項目：値」「1 書類名：通数」の行を項目と値に分ける。地の文（読点・句点のある行）は null。
+ */
+function matchColonTableLine(line: string, inPartyBlock: boolean) {
+    const listMatch = line.match(/^[-*] (.*?)[：:](.*)$/);
+    if (listMatch && !isProseColonLine(listMatch, 1, inPartyBlock)) {
+        return { numbered: false, label: listMatch[1].trim(), value: listMatch[2].trim() };
+    }
+    const numberedMatch = line.match(/^([0-9０-９]+)[　\s]+(.+?)[：:](.*)$/);
+    if (numberedMatch && !isProseColonLine(numberedMatch, 2, inPartyBlock)) {
+        return { numbered: true, label: `${numberedMatch[1]}　${numberedMatch[2].trim()}`, value: numberedMatch[3].trim() };
+    }
+    return null;
 }
 
 function blockAlignment(blockSide: 'right' | 'left' | null) {
@@ -166,6 +168,7 @@ export function parseCourtMarkdown(markdown: string, fallbackTitle = '裁判文�
     let compactFont = false;
     let currentLevel = 0;
     let blockSide: 'right' | 'left' | null = null;
+    let inLandscape = false;
     let lastHeader = '';
 
     for (let index = 0; index < lines.length; index++) {
@@ -184,6 +187,25 @@ export function parseCourtMarkdown(markdown: string, fallbackTitle = '裁判文�
         }
         if (trimmed === '### --') {
             blockSide = null;
+            currentLevel = 0;
+            continue;
+        }
+        // 小さい字のブロック（### --小）。Word では字の大きさは変えず、印を題名や本文にしない
+        if (trimmed === '### --小') {
+            currentLevel = 0;
+            continue;
+        }
+        // 横置きの頁（### --横 〜 ### --縦）。Word では用紙の向きは変えず、前後で改頁だけする
+        if (trimmed === '### --横' || trimmed === '### --縦') {
+            if (trimmed === '### --横' ? !inLandscape : inLandscape) {
+                blocks.push(paragraph('', {
+                    kind: 'break',
+                    pageBreakBefore: true,
+                    firstLineIndent: false,
+                    alignment: 'left'
+                }));
+            }
+            inLandscape = trimmed === '### --横';
             currentLevel = 0;
             continue;
         }
@@ -206,7 +228,8 @@ export function parseCourtMarkdown(markdown: string, fallbackTitle = '裁判文�
             const hasHeader = tableLines.length > 1 && isPipeSeparator(tableLines[1]);
             const rowLines = tableLines.filter(line => !isPipeSeparator(line));
             const rawRows = rowLines.map(parsePipeCells);
-            const evidence = rawRows[0]?.some(cell => cell.includes('号証')) || false;
+            // 証拠説明書の表は、見出し行に「号証」と「標目」又は「立証趣旨」がある表だけ
+            const evidence = rowLines.length > 0 && isEvidenceHeaderRow(rowLines[0].slice(1, -1));
             const rows = rawRows.map((cells, rowIndex) => cells.map(cell => ({
                 runs: parseCourtInline(cell),
                 header: hasHeader && rowIndex === 0
@@ -221,11 +244,9 @@ export function parseCourtMarkdown(markdown: string, fallbackTitle = '裁判文�
             continue;
         }
 
-        const firstListTable = trimmed.match(/^[-*]\s+(.+?)[：:](.*)$/);
-        const firstNumberedTable = trimmed.match(/^([0-9０-９]+)[　\s]+(.+?)[：:](.*)$/);
-        if (firstListTable || firstNumberedTable) {
+        if (matchColonTableLine(trimmed, blockSide !== null)) {
             const rows: CourtTableCell[][] = [];
-            let attachment = Boolean(firstNumberedTable) || lastHeader === '附属書類' || lastHeader === '証拠書類';
+            let attachment = isAttachmentHeader(lastHeader);
             let next = index;
             while (next < lines.length) {
                 const candidate = lines[next].trim();
@@ -233,21 +254,13 @@ export function parseCourtMarkdown(markdown: string, fallbackTitle = '裁判文�
                     next++;
                     continue;
                 }
-                const listMatch = candidate.match(/^[-*]\s+(.+?)[：:](.*)$/);
-                const numberedMatch = candidate.match(/^([0-9０-９]+)[　\s]+(.+?)[：:](.*)$/);
-                if (!listMatch && !numberedMatch) break;
-                if (numberedMatch) {
-                    attachment = true;
-                    rows.push([
-                        { runs: parseCourtInline(`${numberedMatch[1]}　${numberedMatch[2].trim()}`) },
-                        { runs: parseCourtInline(numberedMatch[3].trim()) }
-                    ]);
-                } else if (listMatch) {
-                    rows.push([
-                        { runs: parseCourtInline(listMatch[1].trim()) },
-                        { runs: parseCourtInline(listMatch[2].trim()) }
-                    ]);
-                }
+                const row = matchColonTableLine(candidate, blockSide !== null);
+                if (!row) break;
+                if (row.numbered) attachment = true;
+                rows.push([
+                    { runs: parseCourtInline(row.label) },
+                    { runs: parseCourtInline(row.value) }
+                ]);
                 next++;
             }
             index = next - 1;
@@ -299,14 +312,7 @@ export function parseCourtMarkdown(markdown: string, fallbackTitle = '裁判文�
             continue;
         }
 
-        const levelInfo = getLevelInfo(trimmed);
-        const isHeader = trimmed.startsWith('#');
-        const markerText = levelInfo
-            ? trimmed.replace(/^#*\s*/, '').replace(levelInfo.marker, '').trim()
-            : '';
-        const isTocHeading = Boolean(levelInfo) && (
-            isHeader || (levelInfo.level <= 2 && !markerText.includes('。') && !/[：:]/.test(markerText))
-        );
+        const { levelInfo, isHeader, markerText, isTocHeading } = getHeadingInfo(trimmed);
 
         if (levelInfo && isTocHeading) {
             const headingText = `${levelInfo.marker}　${markerText}`;

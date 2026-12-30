@@ -157,9 +157,9 @@ function shouldCopyPdfJsDistEntry(relative, entry) {
         if (parts[2] !== 'build' || entry.isDirectory()) {
             return false;
         }
-        return entry.name === 'pdf.js' ||
-            entry.name === 'pdf.worker.js' ||
-            entry.name === 'pdf.worker.entry.js';
+        // pdfjs-dist 4 の名前（3 までは pdf.js・pdf.worker.js だった）。src/lib/pdfjs_loader.ts が読み込む
+        return entry.name === 'pdf.mjs' ||
+            entry.name === 'pdf.worker.mjs';
     }
 
     if (child === 'cmaps' || child === 'standard_fonts') {
@@ -170,7 +170,7 @@ function shouldCopyPdfJsDistEntry(relative, entry) {
         if (parts.length === 2) {
             return true;
         }
-        return !entry.isDirectory() && entry.name === 'pdf.image_decoders.js';
+        return !entry.isDirectory() && entry.name === 'pdf.image_decoders.mjs';
     }
 
     return false;
@@ -398,13 +398,22 @@ function main() {
         }
     }
 
-    console.log(`[release] creating ${zipPath}`);
-    createZip();
+    // package_pdfjs_release.js から呼ばれたときは、そちらが PDF.js の資産を足してから ZIP を作る（2回作らない）
+    if (process.env.HOUHI_RELEASE_SKIP_ZIP === '1') {
+        console.log('[release] folder is ready (ZIP is created by the caller)');
+    } else {
+        console.log(`[release] creating ${zipPath}`);
+        createZip();
+        console.log(`[release] zip: ${zipPath}`);
+    }
 
     console.log('[release] done');
     console.log(`[release] folder: ${packageDir}`);
     console.log(`[release] exe: ${houhiExe}`);
-    console.log(`[release] zip: ${zipPath}`);
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = { shouldCopyNodeModule };

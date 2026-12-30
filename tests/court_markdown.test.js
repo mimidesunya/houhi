@@ -500,3 +500,99 @@ test('convertMarkdownToCourtHtml: ### --小 left open is closed before ### --縦
     assert.equal((open.match(/<div class="small">/g) || []).length, 1);
     assert.equal((open.match(/<\/div>/g) || []).length, 1);
 });
+
+// ─── 表・階層・ブロックの閉じ方 ──────────────────────────────
+
+// <ol> と </ol> の数、<li> と </li> の数、<div> と </div> の数がそれぞれ合っているか
+function assertBalanced(html) {
+    for (const tag of ['ol', 'li', 'ul', 'div', 'table']) {
+        const opened = (html.match(new RegExp(`<${tag}[ >]`, 'g')) || []).length;
+        const closed = (html.match(new RegExp(`</${tag}>`, 'g')) || []).length;
+        assert.equal(closed, opened, `<${tag}> の開きと閉じの数が合わない\n${html}`);
+    }
+}
+
+test('convertMarkdownToCourtHtml: a document that starts at a deeper level closes only the lists it opened', () => {
+    // 「1 …」で始まる文書は <ol> を1つしか開かない。以前は階層の数（2回）閉じていた
+    const fromLevel2 = convertMarkdownToCourtHtml(['1 請求の趣旨', '本文です。', '以上'].join('\n'));
+    assertBalanced(fromLevel2);
+    assert.equal((fromLevel2.match(/<\/ol>/g) || []).length, 1, fromLevel2);
+
+    const fromLevel3 = convertMarkdownToCourtHtml(['(1) 括弧の番号で始める。', '(2) 次の項目。', '# 別紙'].join('\n'));
+    assertBalanced(fromLevel3);
+});
+
+test('convertMarkdownToCourtHtml: going up past the level the document started at opens that list', () => {
+    // 以前は </li><li> だけが出て、「第1」が <ol> の外の <li> になっていた
+    const result = convertMarkdownToCourtHtml(['(1) 括弧の番号で始める。', '第1 見出しに上がる', '1 本文の項目。'].join('\n'));
+    assertBalanced(result);
+    const lvl3Close = result.indexOf('</ol>');
+    const lvl1Open = result.indexOf('<ol class="lvl1">');
+    assert.ok(lvl3Close >= 0 && lvl1Open > lvl3Close, result);
+    assert.ok(result.indexOf('<h1>第1　見出しに上がる</h1>') > lvl1Open, result);
+});
+
+test('convertMarkdownToCourtHtml: every template renders with balanced list, table and block tags', () => {
+    const dir = path.resolve('src/templates');
+    for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.md'))) {
+        const html = convertMarkdownToCourtHtml(fs.readFileSync(path.join(dir, name), 'utf-8'));
+        try {
+            assertBalanced(html);
+        } catch (err) {
+            throw new Error(`${name}: ${err.message.split('\n')[0]}`);
+        }
+    }
+});
+
+test('convertMarkdownToCourtHtml: a block marker closes an open evidence table in place', () => {
+    const evidence = ['|号証|標目|立証趣旨|', '|:---|:---|:---|', '|甲1|契約書|契約の成立|'];
+    // 以前は ### --右 が証拠説明書の表を閉じず、表が右寄せの欄の後ろへ出た
+    const beforeRight = convertMarkdownToCourtHtml(['# 証拠説明書', ...evidence, '### --右', '- 原告: 甲野　太郎', '### --', '以上'].join('\n'));
+    assertBalanced(beforeRight);
+    assert.ok(beforeRight.indexOf('</table>') < beforeRight.indexOf('<div class="right">'), beforeRight);
+
+    // 小さい字のブロックと横置きの頁の中の表は、ブロックの中で閉じる
+    const inSmall = convertMarkdownToCourtHtml(['### --小', ...evidence, '### --', '本文'].join('\n'));
+    assert.ok(inSmall.indexOf('<table class="evidence">') < inSmall.indexOf('</div>'), inSmall);
+    assert.ok(inSmall.indexOf('</table>') < inSmall.indexOf('</div>'), inSmall);
+    const inLandscape = convertMarkdownToCourtHtml(['### --横', ...evidence, '### --縦', '本文'].join('\n'));
+    assert.ok(inLandscape.indexOf('</table>') < inLandscape.indexOf('</div>'), inLandscape);
+});
+
+test('convertMarkdownToCourtHtml: an item table and an evidence table next to each other keep their order', () => {
+    const evidence = ['|号証|標目|立証趣旨|', '|:---|:---|:---|', '|甲1|契約書|契約の成立|'];
+    // 以前は項目表が「見出し付きの表」になり、証拠説明書の表が次の段落の後ろへ出た
+    const infoFirst = convertMarkdownToCourtHtml(['- 事件番号：令和8年(ワ)第1号', ...evidence, '本文1', '本文2'].join('\n'));
+    assert.match(infoFirst, /<table class="info default-info">/);
+    assert.doesNotMatch(infoFirst, /has-header/);
+    assert.ok(infoFirst.indexOf('<table class="evidence">') < infoFirst.indexOf('<p>本文1</p>'), infoFirst);
+
+    const evidenceFirst = convertMarkdownToCourtHtml([...evidence, '- 附属書類：1通', '本文'].join('\n'));
+    assert.ok(evidenceFirst.indexOf('<table class="evidence">') < evidenceFirst.indexOf('<table class="info default-info">'), evidenceFirst);
+});
+
+test('convertMarkdownToCourtHtml: a party block left open is closed at the end', () => {
+    const right = convertMarkdownToCourtHtml(['# 準備書面', '### --右', '- 原告: 甲野　太郎'].join('\n'));
+    assertBalanced(right);
+    assert.ok(right.trimEnd().endsWith('</div>'), right);
+
+    // 左寄せの欄が連絡先で終わるときは、### -- で閉じたときと同じ印を付ける
+    const left = convertMarkdownToCourtHtml(['### --左', '- 原告: 甲野　太郎', '- 電話: 03-0000-0000'].join('\n'));
+    assertBalanced(left);
+    assert.match(left, /<p class="contact contact-end">電話 03-0000-0000<\/p>\n<\/div>/);
+});
+
+test('convertMarkdownToCourtHtml: a numbered attachment heading gives its table the attachment widths', () => {
+    // 「## 5 添付書類」の下の表は att で組む。以前は列幅だけが項目表（default-info）のほうへ入っていた
+    const md = ['## 5 添付書類', '', '- 開示（不開示）通知書写し:1通', '- 開示申出書写し:1通', '', '以上'].join('\n');
+    const result = convertMarkdownToCourtHtml(md);
+    assert.match(result, /<table class="att">/);
+    assert.match(result, /table\.att td\.col-1 \{ width: [\d.]+em; \}/);
+    assert.match(result, /table\.att td\.col-2 \{ width: [\d.]+em; \}/);
+    assert.doesNotMatch(result, /table\.default-info/);
+
+    // 番号のない見出し（# 附属書類）と同じ列幅になる
+    const plain = convertMarkdownToCourtHtml(md.replace('## 5 添付書類', '# 添付書類'));
+    const widths = html => (html.match(/table\.att td\.col-\d \{[^}]*\}/g) || []).join('\n');
+    assert.equal(widths(result), widths(plain));
+});

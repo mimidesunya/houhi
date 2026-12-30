@@ -199,3 +199,31 @@ test('stamp_core: convertImageBytesToPdf places a PNG on an A4 page of the same 
     const [page] = (await PDFDocument.load(pdf)).getPages();
     assert.deepEqual(page.getSize(), { width: A4_LANDSCAPE[0], height: A4_LANDSCAPE[1] });
 });
+
+test('stamp_core: stampPdfBytes parses an A4 PDF once and a non-A4 PDF twice', async () => {
+    // PDFDocument.load の回数を数える（stamp_core と同じ pdf-lib を見ている）
+    const originalLoad = PDFDocument.load;
+    let loads = 0;
+    PDFDocument.load = function (...args) {
+        loads++;
+        return originalLoad.apply(this, args);
+    };
+    try {
+        // 全頁が A4 なら、大きさを調べた文書にそのまま刷る（以前は読み直していた）
+        const a4 = await makePdf([A4, A4]);
+        loads = 0;
+        const stamped = await core.stampPdfBytes(a4, '甲1', recordingPainter([]), {});
+        assert.equal(loads, 1);
+        assert.equal(stamped.pageCount, 2);
+
+        // 非A4 の頁は A4 に載せ直した PDF を読み直す
+        const letter = await makePdf([[612, 792]]);
+        loads = 0;
+        const resized = await core.stampPdfBytes(letter, '甲2', recordingPainter([]), {});
+        assert.equal(loads, 2);
+        const [page] = (await originalLoad.call(PDFDocument, resized.bytes)).getPages();
+        assert.deepEqual(page.getSize(), { width: A4[0], height: A4[1] });
+    } finally {
+        PDFDocument.load = originalLoad;
+    }
+});

@@ -93,3 +93,36 @@ test('transcribe_audio: output path uses content-based transcript suffix', () =>
     }, 'houhi');
     assert.equal(result, path.join('dir', '2026-01-02_反訳書_先日の請求書について確認します.md'));
 });
+
+test('transcribe_audio: a colon inside a sentence is not a speaker, and lines without a speaker are kept', () => {
+    const items = parseTranscriptResponse([
+        '集合は10:30で、場所は駅前です。',
+        '山田：はい、分かりました。',
+        '少し遅れるかもしれません。',
+        '',
+        '鈴木: 30分後に着きます。',
+        '[00:42] 話者1:10時でお願いします。',
+        '',
+        '最後に確認します。',
+    ].join('\n'));
+
+    assert.deepEqual(items, [
+        { speaker: '不明', time: '', text: '集合は10:30で、場所は駅前です。' },
+        { speaker: '山田', time: '', text: 'はい、分かりました。 少し遅れるかもしれません。' },
+        { speaker: '鈴木', time: '', text: '30分後に着きます。' },
+        { speaker: '話者1', time: '00:42', text: '10時でお願いします。' },
+        { speaker: '不明', time: '', text: '最後に確認します。' },
+    ]);
+});
+
+test('transcribe_audio: speakers are not invented when the response does not name them', () => {
+    // 話者の無い文章だけの応答。以前は段落ごとに 話者1・話者2 を交互に割り当てていた
+    assert.deepEqual(parseTranscriptResponse('お世話になります。\n\n先日の件です。\n\nよろしくお願いします。'), [
+        { speaker: '不明', time: '', text: 'お世話になります。' },
+        { speaker: '不明', time: '', text: '先日の件です。' },
+        { speaker: '不明', time: '', text: 'よろしくお願いします。' },
+    ]);
+    // JSON でも、話者の無い発言に 話者3 のような番号を作らない
+    const items = parseTranscriptResponse(JSON.stringify({ items: [{ speaker: '山田', text: 'はい。' }, { text: 'ええ。' }, { text: 'では。' }] }));
+    assert.deepEqual(items.map(item => item.speaker), ['山田', '不明', '不明']);
+});

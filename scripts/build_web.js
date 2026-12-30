@@ -4,7 +4,8 @@ const { compileTs, requireTs } = require('./ts_loader');
 const { buildAiKits } = require('./build_ai_kits');
 
 const projectRoot = path.resolve(__dirname, '..');
-const webDir = path.join(projectRoot, 'web');
+// 出力先。既定は web/。試験では HOUHI_WEB_OUT_DIR で別のフォルダへ作って比べる（tests/build_web.test.js）
+const webDir = process.env.HOUHI_WEB_OUT_DIR ? path.resolve(process.env.HOUHI_WEB_OUT_DIR) : path.join(projectRoot, 'web');
 const vendorDir = path.join(webDir, 'vendor');
 
 const pdfEntryId = 'src/web/app';
@@ -34,6 +35,7 @@ const moduleFiles = {
   'src/lib/ai_archive/warnings_renderer': path.join(projectRoot, 'src/lib/ai_archive/warnings_renderer.ts'),
   'src/web/document_title': path.join(projectRoot, 'src/web/document_title.ts'),
   'src/web/markdown_normalizer': path.join(projectRoot, 'src/web/markdown_normalizer.ts'),
+  'src/web/download': path.join(projectRoot, 'src/web/download.ts'),
   [pdfEntryId]: path.join(projectRoot, 'src/web/app.ts'),
   [draftingEntryId]: path.join(projectRoot, 'src/web/drafting.ts'),
   'src/web/zip': path.join(projectRoot, 'src/web/zip.ts'),
@@ -60,6 +62,33 @@ function jsString(value) {
 
 function normalizeNewlines(value) {
   return String(value || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+/**
+ * 元のファイルを文字として読む。改行は LF にそろえる。
+ * Windows の作業フォルダでは同じファイルが CRLF のことも LF のこともあり、そのまま埋め込むと、
+ * 元が変わっていないのに出力が変わる（JSON の中の \r\n は git も直さない）。
+ */
+function readText(filePath) {
+  return normalizeNewlines(fs.readFileSync(filePath, 'utf-8'));
+}
+
+/**
+ * 出力を LF で書く。中身が今のファイルと同じなら書かない（改行が CRLF か LF かだけの違いも同じとみなす）。
+ * git が CRLF で取り出したファイルを LF で書き直すと、中身が同じでも git status に変更として出るため。
+ */
+function writeTextIfChanged(filePath, content) {
+  const next = normalizeNewlines(content);
+  if (fs.existsSync(filePath) && normalizeNewlines(fs.readFileSync(filePath, 'utf-8')) === next) {
+    return false;
+  }
+  fs.writeFileSync(filePath, next, 'utf-8');
+  return true;
+}
+
+function writeOutput(relativePath, content, verb = 'built') {
+  const changed = writeTextIfChanged(path.join(webDir, relativePath), content);
+  console.log(`[web] ${verb} web/${relativePath}${changed ? '' : '（変更なし）'}`);
 }
 
 function extractMarkdownSection(markdown, heading) {
@@ -134,7 +163,8 @@ function readTemplateSources() {
   const templatesDir = path.join(projectRoot, 'src/templates');
   return fs.readdirSync(templatesDir)
     .filter(name => name.endsWith('.md'))
-    .map(name => ({ fileName: name, markdown: fs.readFileSync(path.join(templatesDir, name), 'utf-8') }));
+    .sort()
+    .map(name => ({ fileName: name, markdown: readText(path.join(templatesDir, name)) }));
 }
 
 function readDraftingData() {
@@ -153,9 +183,9 @@ function readDraftingData() {
       };
     });
 
+  // 作った日時は入れない（入れると、元が変わらなくても作り直すたびに出力が変わる）
   return {
-    generatedAt: new Date().toISOString(),
-    rules: fs.readFileSync(rulesPath, 'utf-8'),
+    rules: readText(rulesPath),
     templates
   };
 }
@@ -177,7 +207,7 @@ function readArchiveData() {
   if (fs.existsSync(virtualTeamInstructionPath)) {
     instructions.push({
       displayPath: `instructions/${virtualTeamInstructionFileName}`,
-      content: buildVirtualTeamArchiveInstructionContent(fs.readFileSync(virtualTeamInstructionPath, 'utf-8')),
+      content: buildVirtualTeamArchiveInstructionContent(readText(virtualTeamInstructionPath)),
       isCommonRules: false,
       isWorkflowGuide: false,
       isTeamGuide: true
@@ -185,8 +215,8 @@ function readArchiveData() {
   }
 
   const ruleFiles = draftingKit.buildRuleInstructionFiles({
-    rules: fs.readFileSync(path.join(baseDir, 'court_doc_rules.md'), 'utf-8'),
-    sample: fs.readFileSync(path.join(baseDir, 'sample.md'), 'utf-8'),
+    rules: readText(path.join(baseDir, 'court_doc_rules.md')),
+    sample: readText(path.join(baseDir, 'sample.md')),
     templates: sources
   });
   for (const file of ruleFiles) {
@@ -200,12 +230,11 @@ function readArchiveData() {
   }
 
   return {
-    generatedAt: new Date().toISOString(),
     instructions
   };
 }
 
-fs.writeFileSync(path.join(webDir, 'app.js'), buildBundle(pdfEntryId, {
+writeOutput('app.js', buildBundle(pdfEntryId, {
   'src/base/court_markdown': moduleFiles['src/base/court_markdown'],
   'src/base/court_check': moduleFiles['src/base/court_check'],
   'src/lib/ai_archive/inference': moduleFiles['src/lib/ai_archive/inference'],
@@ -217,12 +246,13 @@ fs.writeFileSync(path.join(webDir, 'app.js'), buildBundle(pdfEntryId, {
   'src/web/document_title': moduleFiles['src/web/document_title'],
   'src/web/markdown_normalizer': moduleFiles['src/web/markdown_normalizer'],
   [pdfEntryId]: moduleFiles[pdfEntryId]
-}), 'utf-8');
-fs.writeFileSync(path.join(webDir, 'drafting.js'), buildBundle(draftingEntryId, {
+}));
+writeOutput('drafting.js', buildBundle(draftingEntryId, {
   'src/lib/template_catalog': moduleFiles['src/lib/template_catalog'],
   [draftingEntryId]: moduleFiles[draftingEntryId]
-}), 'utf-8');
-fs.writeFileSync(path.join(webDir, 'archive.js'), buildBundle(archiveEntryId, {
+}));
+writeOutput('drafting-data.js', `window.HOUHI_DRAFTING_DATA = ${JSON.stringify(readDraftingData())};\n`);
+writeOutput('archive.js', buildBundle(archiveEntryId, {
   'src/lib/ai_archive/case_index_renderer': moduleFiles['src/lib/ai_archive/case_index_renderer'],
   'src/lib/ai_archive/constants': moduleFiles['src/lib/ai_archive/constants'],
   'src/lib/ai_archive/inference': moduleFiles['src/lib/ai_archive/inference'],
@@ -234,41 +264,26 @@ fs.writeFileSync(path.join(webDir, 'archive.js'), buildBundle(archiveEntryId, {
   'src/lib/ai_archive/team_instruction': moduleFiles['src/lib/ai_archive/team_instruction'],
   'src/lib/ai_archive/utils': moduleFiles['src/lib/ai_archive/utils'],
   'src/lib/ai_archive/warnings_renderer': moduleFiles['src/lib/ai_archive/warnings_renderer'],
+  'src/web/download': moduleFiles['src/web/download'],
   'src/web/zip': moduleFiles['src/web/zip'],
   [archiveEntryId]: moduleFiles[archiveEntryId]
-}), 'utf-8');
-fs.writeFileSync(path.join(webDir, 'stamp.js'), buildBundle(stampEntryId, {
+}));
+writeOutput('archive-data.js', `window.HOUHI_ARCHIVE_DATA = ${JSON.stringify(readArchiveData())};\n`);
+writeOutput('stamp.js', buildBundle(stampEntryId, {
   'src/lib/stamp_core': moduleFiles['src/lib/stamp_core'],
+  'src/web/download': moduleFiles['src/web/download'],
   'src/web/zip': moduleFiles['src/web/zip'],
   [stampEntryId]: moduleFiles[stampEntryId]
-}, ['pdf-lib']), 'utf-8');
-fs.writeFileSync(path.join(webDir, 'fax.js'), buildBundle(faxEntryId, {
+}, ['pdf-lib']));
+writeOutput('fax.js', buildBundle(faxEntryId, {
+  'src/web/download': moduleFiles['src/web/download'],
   [faxEntryId]: moduleFiles[faxEntryId]
-}), 'utf-8');
-fs.writeFileSync(
-  path.join(webDir, 'drafting-data.js'),
-  `window.HOUHI_DRAFTING_DATA = ${JSON.stringify(readDraftingData())};\n`,
-  'utf-8'
-);
-fs.writeFileSync(
-  path.join(webDir, 'archive-data.js'),
-  `window.HOUHI_ARCHIVE_DATA = ${JSON.stringify(readArchiveData())};\n`,
-  'utf-8'
-);
-fs.copyFileSync(path.join(projectRoot, 'src/base/style.css'), path.join(webDir, 'court.css'));
-fs.copyFileSync(
-  path.join(projectRoot, 'node_modules/pagedjs/dist/paged.polyfill.min.js'),
-  path.join(vendorDir, 'paged.polyfill.min.js')
+}));
+writeOutput('court.css', readText(path.join(projectRoot, 'src/base/style.css')), 'copied');
+writeOutput(
+  'vendor/paged.polyfill.min.js',
+  fs.readFileSync(path.join(projectRoot, 'node_modules/pagedjs/dist/paged.polyfill.min.js'), 'utf-8'),
+  'copied'
 );
 
-buildAiKits();
-
-console.log('[web] built web/app.js');
-console.log('[web] built web/drafting.js');
-console.log('[web] built web/drafting-data.js');
-console.log('[web] built web/archive.js');
-console.log('[web] built web/archive-data.js');
-console.log('[web] built web/stamp.js');
-console.log('[web] built web/fax.js');
-console.log('[web] copied web/court.css');
-console.log('[web] copied web/vendor/paged.polyfill.min.js');
+buildAiKits({ outDir: path.join(webDir, 'downloads') });

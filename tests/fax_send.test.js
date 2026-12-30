@@ -25,6 +25,7 @@ const {
     buildPreviewPayload,
     formatBlankPagesWarning,
     describeMailServerError,
+    sendFaxMails,
     main,
 } = require('../dist/src/fax_send.js');
 
@@ -36,7 +37,8 @@ test('wrapMarkdownInHtml: returns valid HTML with default title', () => {
     assert.ok(html.includes('<title>裁判文書</title>'));
     assert.ok(html.includes('# Test'));
     assert.ok(html.includes('<pre>'));
-    assert.ok(html.includes('court_markdown.js'));
+    // <pre> は Node の側で HTML にする。ブラウザで動かないスクリプトは読み込ませない
+    assert.ok(!html.includes('<script'));
     assert.ok(html.includes('style.css'));
 });
 
@@ -109,7 +111,7 @@ test('getFaxSendConfiguration: explains missing settings and that PDF processing
     });
 
     const result = getFaxSendConfiguration({
-        mail: { user: 'sender@example.test', password: 'secret' },
+        mail: { user: 'sender@example.test', password: 'secret', smtp: { host: 'smtp.example.test' } },
         mfax: { sendPassword: 'fax-secret', fromAddress: 'fax@example.test' },
     });
     assert.equal(result.mailConfig.user, 'sender@example.test');
@@ -117,10 +119,26 @@ test('getFaxSendConfiguration: explains missing settings and that PDF processing
     assert.equal(result.sendPassword, 'fax-secret');
 });
 
+test('getFaxSendConfiguration: template placeholders (YOUR_…) count as missing', () => {
+    // config.template.json を写しただけの設定。以前は mfax のチェックを通り、送信の直前まで進んだ
+    const template = JSON.parse(fs.readFileSync(path.resolve('config.template.json'), 'utf-8'));
+    assert.throws(() => getFaxSendConfiguration(template, { configPath: 'config.json', searchStartDirs: ['C:\\houhi'] }), error => {
+        assert.match(error.message, /不足項目: mail\.user, mail\.password, mail\.smtp\.host, mfax\.sendPassword/);
+        return true;
+    });
+
+    // 送信元だけ雛形のままなら、メールのアドレスを送信元にする
+    const result = getFaxSendConfiguration({
+        mail: { user: 'sender@example.test', password: 'secret', smtp: { host: 'smtp.example.test' } },
+        mfax: { sendPassword: 'fax-secret', fromAddress: 'YOUR_FROM_ADDRESS' },
+    });
+    assert.equal(result.fromAddress, 'sender@example.test');
+});
+
 // ─── 秒速FAX ─────────────────────────────────────────────────
 
 const byosokuBaseConfig = {
-    mail: { user: 'sender@example.test', password: 'secret' },
+    mail: { user: 'sender@example.test', password: 'secret', smtp: { host: 'smtp.example.test' } },
     fax: { provider: 'byosoku' },
     byosokuFax: { sendAddress: 'send-123@fax.example.test' },
 };
@@ -135,7 +153,7 @@ test('normalizeFaxProvider: defaults to mfax and accepts byosoku aliases', () =>
 
 test('getFaxSendConfiguration: byosoku requires a real send address', () => {
     assert.throws(() => getFaxSendConfiguration({
-        mail: { user: 'sender@example.test', password: 'secret' },
+        mail: { user: 'sender@example.test', password: 'secret', smtp: { host: 'smtp.example.test' } },
         fax: { provider: 'byosoku' },
         byosokuFax: { sendAddress: 'YOUR_BYOSOKU_SEND_ADDRESS' },
     }, { configPath: 'config.json', searchStartDirs: ['C:\\houhi'] }), error => {
@@ -342,8 +360,9 @@ test('main: stops before reading an invalid PDF when FAX settings are missing', 
     const errors = [];
     const originalConsoleError = console.error;
     console.error = (...parts) => errors.push(parts.join(' '));
+    let ok;
     try {
-        await main({
+        ok = await main({
             args: ['--no-dither', inputPath],
             loadConfig: () => null,
             configPath: null,
@@ -353,6 +372,8 @@ test('main: stops before reading an invalid PDF when FAX settings are missing', 
         console.error = originalConsoleError;
     }
 
+    // 失敗で終わったことを戻り値で知らせる（終了コード 1 になる）
+    assert.equal(ok, false);
     assert.match(errors.join('\n'), /\[設定エラー\]/);
     assert.match(errors.join('\n'), /PDFファイルの読込・結合・二値化は開始していません/);
     assert.match(errors.join('\n'), /config\.json は見つかりませんでした/);
@@ -554,4 +575,67 @@ test('extractFaxNumbers: uses same-line prefix as name', () => {
     ].join('\n');
     const result = extractFaxNumbers(md);
     assert.equal(result[0].name, '被告側');
+});
+
+// ─── 送信と送信済みフォルダへの保存 ─────────────────────────────
+
+// 実際のメールは送らない。送信（transporter）と保存（archive）を差し替えて、呼ばれ方だけを見る
+function runSendFaxMails({ archive, sendMail }) {
+    const sent = [];
+    const logs = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...parts) => logs.push(parts.join(' '));
+    console.error = (...parts) => logs.push(parts.join(' '));
+    const promise = sendFaxMails({
+        faxNumbers: [
+            { label: '裁判所', name: '東京地裁', number: '0311112222' },
+            { label: '相手方', name: '乙野', number: '0333334444' },
+        ],
+        parts: [{ pages: [0], bytes: Buffer.from('%PDF-1.4\n') }],
+        attachFilename: '書面.pdf',
+        sendConfiguration: {
+            provider: 'mfax',
+            mailConfig: { user: 'sender@example.test' },
+            fromAddress: 'sender@example.test',
+            sendPassword: 'fax-secret',
+        },
+        transporter: {
+            sendMail: sendMail || (async (mailOptions) => {
+                sent.push(mailOptions.to);
+                return { messageId: `<${sent.length}@example.test>` };
+            }),
+        },
+        archive,
+    });
+    return promise.finally(() => {
+        console.log = originalLog;
+        console.error = originalError;
+    }).then(result => ({ result, sent, logs }));
+}
+
+test('sendFaxMails: a failed save to the sent folder does not stop the remaining destinations', async () => {
+    let archiveCalls = 0;
+    const { result, sent, logs } = await runSendFaxMails({
+        archive: async (rawMessage) => {
+            archiveCalls++;
+            assert.ok(Buffer.isBuffer(rawMessage) && rawMessage.length > 0);
+            if (archiveCalls === 1) throw new Error('IMAP に接続できません（試験）');
+        },
+    });
+
+    // 1件目の保存に失敗しても、2件目の宛先へ送る
+    assert.deepEqual(sent, ['0311112222@mfax.jp', '0333334444@mfax.jp']);
+    assert.equal(archiveCalls, 2);
+    assert.deepEqual(result, { archiveFailures: 1 });
+    assert.match(logs.join('\n'), /\[警告\] 送信済みフォルダへ保存できませんでした.*IMAP に接続できません/);
+});
+
+test('sendFaxMails: a failed send stops there and reports the SMTP error', async () => {
+    let archiveCalls = 0;
+    await assert.rejects(runSendFaxMails({
+        sendMail: async () => { throw new Error('SMTP 認証に失敗（試験）'); },
+        archive: async () => { archiveCalls++; },
+    }), /SMTP 認証に失敗/);
+    assert.equal(archiveCalls, 0);
 });

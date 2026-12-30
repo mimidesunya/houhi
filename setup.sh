@@ -156,7 +156,9 @@ run_windows_steps_via_interop() {
     WINDOWS_DIR=$(wslpath -w "$SCRIPT_DIR")
     echo "WSL で Node.js を直接実行できないため、Node.js 系コマンドは Windows 側で実行します..."
 
-    HOUHI_SETUP_DIR="$WINDOWS_DIR" cmd.exe /d /c "cd /d %HOUHI_SETUP_DIR% && setup.cmd"
+    # WSL の環境変数は、WSLENV に名前を挙げたものだけが Windows 側へ渡る（挙げないと %HOUHI_SETUP_DIR% が空のまま cd に失敗する）
+    HOUHI_SETUP_DIR="$WINDOWS_DIR" WSLENV="HOUHI_SETUP_DIR/w${WSLENV:+:$WSLENV}" \
+        cmd.exe /d /c "cd /d %HOUHI_SETUP_DIR% && setup.cmd"
 }
 
 if should_run_via_windows; then

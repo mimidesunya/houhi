@@ -9,11 +9,14 @@ const ts = require('typescript');
 const cache = new Map();
 
 function compileTs(filePath) {
-  const source = fs.readFileSync(filePath, 'utf-8');
+  // 改行は LF にそろえる。元が CRLF だと、テンプレート文字列の中の改行が CRLF のまま出力に入り、
+  // 作業フォルダの改行しだいで出力が変わる
+  const source = fs.readFileSync(filePath, 'utf-8').replace(/\r\n/g, '\n');
   return ts.transpileModule(source, {
     compilerOptions: {
       target: ts.ScriptTarget.ES2021,
       module: ts.ModuleKind.CommonJS,
+      newLine: ts.NewLineKind.LineFeed,
       esModuleInterop: true,
       noEmitOnError: false
     },

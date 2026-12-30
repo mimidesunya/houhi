@@ -107,6 +107,10 @@ export function applyManualPageNumbers(root: Document = document) {
     root.head.appendChild(pageNumberStyle);
 
     Array.prototype.forEach.call(root.querySelectorAll('.pagedjs_page'), (page: HTMLElement, index: number) => {
+        // 横向きの頁（### --横）は、番号を頁の左に出す（style.css の @page yoko）。下にも書くと番号が2つになる
+        if (page.classList.contains('pagedjs_yoko_page')) {
+            return;
+        }
         const footer = page.querySelector('.pagedjs_margin-bottom-center .pagedjs_margin-content');
         if (footer) {
             if (footer.parentElement) {

@@ -4,6 +4,7 @@ import { buildArchiveManifest } from '../lib/ai_archive/manifest';
 import { buildArchiveReadme, buildCaseIndex, buildStartHere, buildWarningsMarkdown } from '../lib/ai_archive/renderers';
 import type { ArchiveWarning, CaseArchiveScan, CaseFileEntry, InstructionEntry, SkippedFileEntry } from '../lib/ai_archive/types';
 import { compareInstructionPaths, countLines, getPathBasename, getPathExtname, isTargetTextFile } from '../lib/ai_archive/utils';
+import { downloadBytes } from './download';
 import { buildStoredZip } from './zip';
 
 type ArchiveInstructionData = {
@@ -15,7 +16,6 @@ type ArchiveInstructionData = {
 };
 
 type ArchiveWebData = {
-    generatedAt: string;
     instructions: ArchiveInstructionData[];
 };
 
@@ -329,19 +329,6 @@ function buildUploadGuide(zipName: string) {
     return `添付したAIアーカイブZIP（${zipName}）を読み込み、まず START_HERE.md と CASE_INDEX.md を確認してください。このメッセージで「訴状を起案して」「時系列を作って」などの具体的な依頼がある場合は、その依頼を優先してください。具体的な依頼がまだない場合は、現在読み取れる状況を根拠ファイルのパス付きで要約し、次に取れる手を提案したうえで、何をしてほしいか私に質問してください。`;
 }
 
-function downloadZip(zipName: string, bytes: Uint8Array) {
-    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-    const blob = new Blob([arrayBuffer], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-
-    link.href = url;
-    link.download = zipName;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-}
 
 async function createArchive() {
     if (selectedFiles.length === 0) {
@@ -401,7 +388,7 @@ async function createArchive() {
         }
 
         const zipBytes = buildStoredZip(ensureUniqueEntries(entries));
-        downloadZip(zipName, zipBytes);
+        downloadBytes(zipName, zipBytes, 'application/zip');
 
         latestGuide = buildUploadGuide(zipName);
         archiveGuideOutput.value = latestGuide;
@@ -507,7 +494,11 @@ chooseDirectoryButton.addEventListener('click', () => directoryInput.click());
 createArchiveButton.addEventListener('click', createArchive);
 copyArchiveGuideButton.addEventListener('click', copyGuide);
 
-directoryInput.addEventListener('change', () => updateSelectedFiles(filesFromInput(directoryInput.files)));
+directoryInput.addEventListener('change', () => {
+    updateSelectedFiles(filesFromInput(directoryInput.files));
+    // 同じフォルダを選び直しても change が起きるよう、選択を空に戻す
+    directoryInput.value = '';
+});
 
 dropZone.addEventListener('click', () => directoryInput.click());
 dropZone.addEventListener('dragover', event => {

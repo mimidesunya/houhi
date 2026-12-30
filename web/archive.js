@@ -647,9 +647,32 @@ ${rows}
 }
 
 },
+"src/web/download": function(require, module, exports) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.downloadBytes = downloadBytes;
+// blob の URL を消すまでの時間。すぐ消すと、保存が始まる前に URL が無効になるブラウザがある
+const REVOKE_DELAY_MS = 60000;
+/**
+ * 作ったファイル（PDF・ZIP）をブラウザに保存させる
+ */
+function downloadBytes(filename, bytes, mimeType) {
+    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const url = URL.createObjectURL(new Blob([arrayBuffer], { type: mimeType }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), REVOKE_DELAY_MS);
+}
+
+},
 "src/web/zip": function(require, module, exports) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.makeUniqueZipPaths = makeUniqueZipPaths;
 exports.buildStoredZip = buildStoredZip;
 const crcTable = (() => {
     const table = new Uint32Array(256);
@@ -745,6 +768,35 @@ function makeEndRecord(entryCount, centralDirectorySize, centralDirectoryOffset)
     return record;
 }
 /**
+ * ZIP の中で同じ名前が重ならないよう、2つ目からは拡張子の前に「-2」「-3」…を付けた名前の一覧を返す。
+ * 大文字と小文字だけが違う名前も重なりとして扱う（Windows で展開すると上書きになる）。
+ */
+function makeUniqueZipPaths(paths) {
+    const used = new Set(paths.map(path => path.toLowerCase()));
+    const seen = new Set();
+    return paths.map(path => {
+        const key = path.toLowerCase();
+        if (!seen.has(key)) {
+            seen.add(key);
+            return path;
+        }
+        const slashIndex = path.lastIndexOf('/');
+        const dotIndex = path.lastIndexOf('.');
+        const hasExtension = dotIndex > slashIndex + 1;
+        const stem = hasExtension ? path.slice(0, dotIndex) : path;
+        const extension = hasExtension ? path.slice(dotIndex) : '';
+        for (let number = 2;; number++) {
+            const candidate = `${stem}-${number}${extension}`;
+            const candidateKey = candidate.toLowerCase();
+            if (!used.has(candidateKey)) {
+                used.add(candidateKey);
+                seen.add(candidateKey);
+                return candidate;
+            }
+        }
+    });
+}
+/**
  * 圧縮しない ZIP を作る。date を渡すとすべての項目の日時をそれにする（同じ中身から同じ ZIP を作るとき）。
  */
 function buildStoredZip(entries, options = {}) {
@@ -784,6 +836,7 @@ const inference_1 = require("../lib/ai_archive/inference");
 const manifest_1 = require("../lib/ai_archive/manifest");
 const renderers_1 = require("../lib/ai_archive/renderers");
 const utils_1 = require("../lib/ai_archive/utils");
+const download_1 = require("./download");
 const zip_1 = require("./zip");
 const archiveData = window.HOUHI_ARCHIVE_DATA;
 const encoder = new TextEncoder();
@@ -1020,18 +1073,6 @@ function ensureUniqueEntries(entries) {
 function buildUploadGuide(zipName) {
     return `添付したAIアーカイブZIP（${zipName}）を読み込み、まず START_HERE.md と CASE_INDEX.md を確認してください。このメッセージで「訴状を起案して」「時系列を作って」などの具体的な依頼がある場合は、その依頼を優先してください。具体的な依頼がまだない場合は、現在読み取れる状況を根拠ファイルのパス付きで要約し、次に取れる手を提案したうえで、何をしてほしいか私に質問してください。`;
 }
-function downloadZip(zipName, bytes) {
-    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    const blob = new Blob([arrayBuffer], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = zipName;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-}
 async function createArchive() {
     if (selectedFiles.length === 0) {
         return;
@@ -1084,7 +1125,7 @@ async function createArchive() {
             });
         }
         const zipBytes = (0, zip_1.buildStoredZip)(ensureUniqueEntries(entries));
-        downloadZip(zipName, zipBytes);
+        (0, download_1.downloadBytes)(zipName, zipBytes, 'application/zip');
         latestGuide = buildUploadGuide(zipName);
         archiveGuideOutput.value = latestGuide;
         copyArchiveGuideButton.disabled = false;
@@ -1178,7 +1219,11 @@ async function filesFromDrop(dataTransfer) {
 chooseDirectoryButton.addEventListener('click', () => directoryInput.click());
 createArchiveButton.addEventListener('click', createArchive);
 copyArchiveGuideButton.addEventListener('click', copyGuide);
-directoryInput.addEventListener('change', () => updateSelectedFiles(filesFromInput(directoryInput.files)));
+directoryInput.addEventListener('change', () => {
+    updateSelectedFiles(filesFromInput(directoryInput.files));
+    // 同じフォルダを選び直しても change が起きるよう、選択を空に戻す
+    directoryInput.value = '';
+});
 dropZone.addEventListener('click', () => directoryInput.click());
 dropZone.addEventListener('dragover', event => {
     event.preventDefault();

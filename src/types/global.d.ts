@@ -16,6 +16,8 @@ declare global {
         output?: string;
         error?: string;
         code?: number;
+        // コンソールの窓を閉じて処理を止めたとき true
+        cancelled?: boolean;
     }
 
     interface ConfigEditorLoadResult {
@@ -59,7 +61,6 @@ declare global {
         getConfigForEditor(): Promise<ConfigEditorLoadResult>;
         saveConfigFromEditor(config: Record<string, any>): Promise<ConfigEditorSaveResult>;
         onLog(callback: (value: string) => void): void;
-        onError(callback: (value: string) => void): void;
         getPathForFile(file: File): string;
     }
 

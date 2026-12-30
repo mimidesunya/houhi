@@ -32,7 +32,6 @@ platforms/windows/launcher/obj/
 *.zip
 houhi-drafting-kit/
 output/
-copper_drivers/
 
 # OS
 .DS_Store

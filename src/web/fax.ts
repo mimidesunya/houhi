@@ -1,3 +1,5 @@
+import { downloadBytes } from './download';
+
 declare const PDFLib: any;
 declare const pdfjsLib: any;
 
@@ -269,6 +271,12 @@ function sortFilesByName() {
     }
 }
 
+// 朱肉の印影などの赤は、輝度だけで二値化すると白く飛ぶので、黒にする。
+// 赤が緑と青のどちらよりも十分に強い画素だけを赤とみなす（緑も強い黄色のマーカーは赤にしない。src/fax_prepare_pdf.ts と同じ式）
+function isRedInkPixel(red: number, green: number, blue: number) {
+    return (red - Math.max(green, blue)) > 30 && red > 60;
+}
+
 function computeLuminanceData(imageData: ImageData, width: number, height: number) {
     const pixels = imageData.data;
     const totalPixels = width * height;
@@ -282,7 +290,7 @@ function computeLuminanceData(imageData: ImageData, width: number, height: numbe
         const green = pixels[position + 1];
         const blue = pixels[position + 2];
 
-        if ((red - Math.min(green, blue)) > 30 && red > 60) {
+        if (isRedInkPixel(red, green, blue)) {
             isRedInk[index] = 1;
         }
 
@@ -355,7 +363,7 @@ function toFaxBinary(imageData: ImageData, threshold: number) {
         const red = pixels[position];
         const green = pixels[position + 1];
         const blue = pixels[position + 2];
-        const isRedInk = (red - Math.min(green, blue)) > 30 && red > 60;
+        const isRedInk = isRedInkPixel(red, green, blue);
         const luminance = 0.299 * red + 0.587 * green + 0.114 * blue;
         const binary = isRedInk ? 0 : (luminance >= threshold ? 255 : 0);
 
@@ -419,15 +427,53 @@ function toFaxBinaryAuto(imageData: ImageData, width: number, height: number, us
     return { threshold: effectiveThreshold, hasPhoto, midToneRatio, dithered };
 }
 
-async function renderPdfPage(file: File, pageNumber: number, dpi: number) {
-    const pdfBytes = new Uint8Array(await file.arrayBuffer());
-    const task = pdfjsLib.getDocument({
-        data: new Uint8Array(pdfBytes),
+/**
+ * PDF.js に渡す設定。CMap（フォントを埋め込んでいない日本語の PDF の字を引くのに要る）、標準フォント、
+ * 画像の復号に使う wasm と ICC は、fax.html が PDF.js を読み込んだ場所（window.HOUHI_PDFJS_BASE）から取る。
+ */
+function pdfDocumentOptions(data: Uint8Array) {
+    const base = String((window as any).HOUHI_PDFJS_BASE || '');
+    const assetUrls = base
+        ? {
+            cMapUrl: `${base}cmaps/`,
+            standardFontDataUrl: `${base}standard_fonts/`,
+            wasmUrl: `${base}wasm/`,
+            iccUrl: `${base}iccs/`,
+        }
+        : {};
+
+    return {
+        data,
+        ...assetUrls,
         cMapPacked: true,
         useSystemFonts: true,
         isEvalSupported: false,
-    });
-    const pdf = await task.promise;
+    };
+}
+
+/**
+ * PDF を PDF.js で開く。使い終えたら close() で worker ごと破棄する
+ * （破棄しないと、開くたびに worker と PDF のデータがブラウザに残る）。
+ */
+async function openPdf(file: File) {
+    const task = pdfjsLib.getDocument(pdfDocumentOptions(new Uint8Array(await file.arrayBuffer())));
+    const close = async () => {
+        try {
+            await task.destroy();
+        } catch (err) {
+            console.warn('PDF を閉じられませんでした。', err);
+        }
+    };
+
+    try {
+        return { pdf: await task.promise, close };
+    } catch (err) {
+        await close();
+        throw err;
+    }
+}
+
+async function renderPdfPage(pdf: any, pageNumber: number, dpi: number) {
     const page = await pdf.getPage(pageNumber);
     const originalViewport = page.getViewport({ scale: 1 });
     const renderViewport = page.getViewport({ scale: dpi / 72 });
@@ -447,7 +493,7 @@ async function renderPdfPage(file: File, pageNumber: number, dpi: number) {
         background: 'rgb(255,255,255)',
     }).promise;
 
-    return { pdf, page, canvas, context, originalViewport };
+    return { page, canvas, context, originalViewport };
 }
 
 function applyBinary(context: CanvasRenderingContext2D, width: number, height: number, options: FaxOptions) {
@@ -512,13 +558,17 @@ async function previewSelected() {
 
     try {
         const options = getOptions();
-        const rendered = await renderPdfPage(selected.file, 1, Math.min(options.dpi, 150));
-        const result = applyBinary(rendered.context, rendered.canvas.width, rendered.canvas.height, options);
-        drawPreview(rendered.canvas);
-        faxPreviewMeta.textContent = `${selected.file.name} / 1ページ目 / 閾値 ${result.threshold}${result.dithered ? ' / ディザリング' : ''}`;
-        setStatus('作成できます');
-        if (typeof rendered.page.cleanup === 'function') rendered.page.cleanup();
-        if (typeof rendered.pdf.cleanup === 'function') rendered.pdf.cleanup();
+        const opened = await openPdf(selected.file);
+        try {
+            const rendered = await renderPdfPage(opened.pdf, 1, Math.min(options.dpi, 150));
+            const result = applyBinary(rendered.context, rendered.canvas.width, rendered.canvas.height, options);
+            drawPreview(rendered.canvas);
+            faxPreviewMeta.textContent = `${selected.file.name} / 1ページ目 / 閾値 ${result.threshold}${result.dithered ? ' / ディザリング' : ''}`;
+            setStatus('作成できます');
+            if (typeof rendered.page.cleanup === 'function') rendered.page.cleanup();
+        } finally {
+            await opened.close();
+        }
     } catch (err) {
         console.error(err);
         faxPreviewMeta.textContent = 'プレビューに失敗しました。';
@@ -557,77 +607,44 @@ async function buildFaxPdf() {
     try {
         const options = getOptions();
         const outputPdf = await PDFLib.PDFDocument.create();
+        // 作っている途中で一覧が変わっても、押したときの順で作る
+        const targets = [...files];
         let pageTotal = 0;
-        let totalPages = 0;
 
-        for (const entry of files) {
-            const pdfBytes = new Uint8Array(await entry.file.arrayBuffer());
-            const task = pdfjsLib.getDocument({
-                data: new Uint8Array(pdfBytes),
-                cMapPacked: true,
-                useSystemFonts: true,
-                isEvalSupported: false,
-            });
-            const pdf = await task.promise;
-            totalPages += pdf.numPages;
-            if (typeof pdf.cleanup === 'function') pdf.cleanup();
-        }
-        setProgress(0, totalPages);
-
-        for (const entry of files) {
+        // ファイルは1回だけ開く。総ページ数は開くまで分からないので、進み具合はファイルごとに出す
+        for (let fileIndex = 0; fileIndex < targets.length; fileIndex++) {
+            const entry = targets[fileIndex];
             appendLog(`読込: ${entry.file.name}`);
-            const pdfBytes = new Uint8Array(await entry.file.arrayBuffer());
-            const task = pdfjsLib.getDocument({
-                data: new Uint8Array(pdfBytes),
-                cMapPacked: true,
-                useSystemFonts: true,
-                isEvalSupported: false,
-            });
-            const pdf = await task.promise;
+            const opened = await openPdf(entry.file);
 
-            for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
-                const page = await pdf.getPage(pageNumber);
-                const originalViewport = page.getViewport({ scale: 1 });
-                const renderViewport = page.getViewport({ scale: options.dpi / 72 });
-                const canvas = document.createElement('canvas');
-                canvas.width = Math.ceil(renderViewport.width);
-                canvas.height = Math.ceil(renderViewport.height);
-                const context = canvas.getContext('2d');
-                if (!context) {
-                    throw new Error('Canvasを初期化できませんでした。');
+            try {
+                const pdf = opened.pdf;
+                for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+                    const { page, canvas, context, originalViewport } = await renderPdfPage(pdf, pageNumber, options.dpi);
+                    const result = applyBinary(context, canvas.width, canvas.height, options);
+                    const image = await outputPdf.embedPng(await canvasToPngBytes(canvas));
+                    const placement = getA4Placement(originalViewport.width, originalViewport.height);
+                    const outputPage = outputPdf.addPage([placement.pageW, placement.pageH]);
+                    outputPage.drawImage(image, {
+                        x: placement.x,
+                        y: placement.y,
+                        width: placement.width,
+                        height: placement.height,
+                    });
+
+                    pageTotal++;
+                    setProgress(fileIndex + pageNumber / pdf.numPages, targets.length);
+                    appendLog(`  ${pageNumber}/${pdf.numPages} ページ / 閾値 ${result.threshold}${result.dithered ? ' / ディザリング' : ''}`);
+                    if (typeof page.cleanup === 'function') page.cleanup();
                 }
-
-                context.fillStyle = '#ffffff';
-                context.fillRect(0, 0, canvas.width, canvas.height);
-                await page.render({
-                    canvasContext: context,
-                    viewport: renderViewport,
-                    background: 'rgb(255,255,255)',
-                }).promise;
-
-                const result = applyBinary(context, canvas.width, canvas.height, options);
-                const image = await outputPdf.embedPng(await canvasToPngBytes(canvas));
-                const placement = getA4Placement(originalViewport.width, originalViewport.height);
-                const outputPage = outputPdf.addPage([placement.pageW, placement.pageH]);
-                outputPage.drawImage(image, {
-                    x: placement.x,
-                    y: placement.y,
-                    width: placement.width,
-                    height: placement.height,
-                });
-
-                pageTotal++;
-                setProgress(pageTotal, totalPages);
-                appendLog(`  ${pageNumber}/${pdf.numPages} ページ / 閾値 ${result.threshold}${result.dithered ? ' / ディザリング' : ''}`);
-                if (typeof page.cleanup === 'function') page.cleanup();
+            } finally {
+                await opened.close();
             }
-
-            if (typeof pdf.cleanup === 'function') pdf.cleanup();
         }
 
         const bytes = await outputPdf.save({ useObjectStreams: false });
-        downloadPdf('fax_送信用.pdf', bytes);
-        setProgress(totalPages, totalPages);
+        downloadBytes('fax_送信用.pdf', bytes, 'application/pdf');
+        setProgress(1, 1);
         appendLog(`完了: ${pageTotal}ページ`);
         setStatus('作成しました。');
     } catch (err) {
@@ -640,25 +657,17 @@ async function buildFaxPdf() {
     }
 }
 
-function downloadPdf(filename: string, bytes: Uint8Array) {
-    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-    const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-}
 
 function filesFromInput(fileList: FileList | null) {
     return Array.from(fileList || []);
 }
 
 chooseFilesButton.addEventListener('click', () => fileInput.click());
-fileInput.addEventListener('change', () => updateFiles(filesFromInput(fileInput.files)));
+fileInput.addEventListener('change', () => {
+    updateFiles(filesFromInput(fileInput.files));
+    // 同じファイルを選び直しても change が起きるよう、選択を空に戻す
+    fileInput.value = '';
+});
 buildFaxButton.addEventListener('click', buildFaxPdf);
 previewFaxButton.addEventListener('click', previewSelected);
 sortFaxFilesButton.addEventListener('click', sortFilesByName);

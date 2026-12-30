@@ -8,7 +8,6 @@ type DraftingTemplate = {
 };
 
 type DraftingData = {
-    generatedAt: string;
     rules: string;
     templates: DraftingTemplate[];
 };

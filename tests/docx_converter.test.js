@@ -204,3 +204,71 @@ test('convertCourtMarkdownToDocx: writes atomically and never overwrites an exis
     assert.equal(fs.readFileSync(markdownPath, 'utf-8'), markdown);
     assert.equal(fs.readdirSync(tempRoot).some(name => name.endsWith('.tmp')), false);
 });
+
+// ─── HTML 側（court_markdown.ts）と同じ見分け方 ──────────────
+
+const textOf = block => (block.runs || []).map(run => run.text || '').join('');
+
+test('parseCourtMarkdown: ### --横・### --縦・### --小 are block markers, not the title', () => {
+    const model = parseCourtMarkdown([
+        '# 準備書面',
+        '本文です。',
+        '### --小',
+        '注の段落です。',
+        '### --',
+        '### --横',
+        '別紙の本文です。',
+        '### --縦',
+        '続きの本文です。',
+    ].join('\n'));
+
+    // 以前は印がそのまま題名になり、題が「--縦」になっていた
+    assert.equal(model.title, '準備書面');
+    assert.equal(model.blocks.filter(block => block.kind === 'title').length, 1);
+    assert.equal(model.blocks.some(block => /--/.test(textOf(block))), false);
+    // 横置きの範囲は、前後で改頁する
+    const kinds = model.blocks.map(block => block.kind);
+    assert.deepEqual(kinds, ['title', 'body', 'body', 'break', 'body', 'break', 'body']);
+    assert.equal(model.blocks[3].pageBreakBefore, true);
+    assert.equal(textOf(model.blocks[4]), '別紙の本文です。');
+});
+
+test('parseCourtMarkdown: a sentence with a colon is not an item table', () => {
+    const model = parseCourtMarkdown([
+        '- 原告は、次のとおり主張する：被告の主張は失当である。',
+        '- 事件番号：令和○年（ワ）第○号',
+        '### --左',
+        '- 原告：甲野　太郎、乙野　花子',
+        '### --',
+    ].join('\n'));
+
+    // 読点・句点のある行は地の文（箇条書き）。当事者欄では、値に読点で名前を並べても表のまま
+    assert.equal(model.blocks[0].type, 'paragraph');
+    assert.equal(model.blocks[0].kind, 'bullet');
+    assert.equal(model.blocks[1].type, 'table');
+    assert.equal(model.blocks[1].rows.length, 1);
+    assert.equal(model.blocks[2].type, 'table');
+    assert.equal(textOf(model.blocks[2].rows[0][1]), '甲野　太郎、乙野　花子');
+});
+
+test('parseCourtMarkdown: evidence tables, attachment headings and level markers follow the HTML side', () => {
+    const general = parseCourtMarkdown(['| 甲号証 | 枚数 |', '| :--- | :--- |', '| 甲1 | 3 |'].join('\n'));
+    assert.equal(general.blocks[0].evidence, false);
+    const evidence = parseCourtMarkdown(['| 号証 | 標目 | 立証趣旨 |', '| :--- | :--- | :--- |', '| 甲1 | 契約書 | 契約の成立 |'].join('\n'));
+    assert.equal(evidence.blocks[0].evidence, true);
+
+    for (const heading of ['附属書類', '証拠書類', '添付書類', '添付資料']) {
+        const model = parseCourtMarkdown([`## 5 ${heading}`, '- 委任状：1通'].join('\n'));
+        assert.equal(model.blocks[1].type, 'table');
+        assert.equal(model.blocks[1].attachment, true, heading);
+    }
+    assert.equal(parseCourtMarkdown(['## 5 当事者', '- 原告：甲野'].join('\n')).blocks[1].attachment, false);
+
+    // 大文字で始まる文は、a・b の階層（小文字だけ）にしない。以前は「X」が番号になり、5段下げられていた
+    const prose = parseCourtMarkdown('X 社の代表者は被告である。').blocks[0];
+    assert.equal(textOf(prose), 'X 社の代表者は被告である。');
+    assert.equal(prose.indentLevel, 0);
+    const lower = parseCourtMarkdown('a 小文字の階層です。').blocks[0];
+    assert.equal(textOf(lower), 'a　小文字の階層です。');
+    assert.equal(lower.indentLevel, 5);
+});

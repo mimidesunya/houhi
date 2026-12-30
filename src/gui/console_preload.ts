@@ -10,3 +10,12 @@ contextBridge.exposeInMainWorld('consoleAPI', {
     onComplete: (callback) => ipcRenderer.on('console-complete', (_event, success) => callback(success)),
     onTaskInfo: (callback) => ipcRenderer.on('console-task-info', (_event, info) => callback(info))
 });
+
+// ファイルを落としても、窓をそのファイルへ移らせない
+for (const type of ['dragover', 'drop']) {
+    window.addEventListener(type, (event) => {
+        event.preventDefault();
+        const transfer = (event as DragEvent).dataTransfer;
+        if (transfer) transfer.dropEffect = 'none';
+    });
+}

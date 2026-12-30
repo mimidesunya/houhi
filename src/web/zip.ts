@@ -127,6 +127,38 @@ function makeEndRecord(entryCount: number, centralDirectorySize: number, central
 }
 
 /**
+ * ZIP の中で同じ名前が重ならないよう、2つ目からは拡張子の前に「-2」「-3」…を付けた名前の一覧を返す。
+ * 大文字と小文字だけが違う名前も重なりとして扱う（Windows で展開すると上書きになる）。
+ */
+export function makeUniqueZipPaths(paths: string[]) {
+    const used = new Set(paths.map(path => path.toLowerCase()));
+    const seen = new Set<string>();
+
+    return paths.map(path => {
+        const key = path.toLowerCase();
+        if (!seen.has(key)) {
+            seen.add(key);
+            return path;
+        }
+
+        const slashIndex = path.lastIndexOf('/');
+        const dotIndex = path.lastIndexOf('.');
+        const hasExtension = dotIndex > slashIndex + 1;
+        const stem = hasExtension ? path.slice(0, dotIndex) : path;
+        const extension = hasExtension ? path.slice(dotIndex) : '';
+        for (let number = 2; ; number++) {
+            const candidate = `${stem}-${number}${extension}`;
+            const candidateKey = candidate.toLowerCase();
+            if (!used.has(candidateKey)) {
+                used.add(candidateKey);
+                seen.add(candidateKey);
+                return candidate;
+            }
+        }
+    });
+}
+
+/**
  * 圧縮しない ZIP を作る。date を渡すとすべての項目の日時をそれにする（同じ中身から同じ ZIP を作るとき）。
  */
 export function buildStoredZip(entries: ZipEntryInput[], options: { date?: Date } = {}) {

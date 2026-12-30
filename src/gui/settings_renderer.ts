@@ -25,6 +25,25 @@ function status(message: string, type: 'normal' | 'ok' | 'error' = 'normal') {
     statusEl.classList.toggle('error', type === 'error');
 }
 
+// 音声認識の API キーの一覧（並びが優先順位）。キーは伏せ字で、見分けるために末尾の4字だけを出す。
+function createKeyList(id: string) {
+    const container = byId(id);
+    return (window as any).apiKeyList.createApiKeyList(container, {
+        name: container.getAttribute('aria-label') || 'APIキー',
+        placeholder: container.dataset.placeholder,
+        inputType: 'password',
+        onStatus: (message: string, type: string) => status(message, type === 'success' ? 'ok' : type === 'error' ? 'error' : 'normal'),
+    });
+}
+
+const openaiKeyList = createKeyList('transcriptionOpenaiApiKeys');
+const geminiKeyList = createKeyList('transcriptionGeminiApiKeys');
+
+// 1つなら前の版と同じ文字列、予備があれば配列で保存する。
+function keysForConfig(keys: string[]) {
+    return keys.length > 1 ? keys : keys[0] || '';
+}
+
 function asObject(value: any): ConfigMap {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
@@ -105,8 +124,8 @@ function fillForm(config: ConfigMap) {
     setValue('transcriptionProvider', transcription.provider || 'openai');
     setValue('transcriptionLanguage', transcription.language || 'ja');
     setValue('transcriptionModel', transcription.model);
-    setValue('transcriptionOpenaiApiKey', transcription.openaiApiKey);
-    setValue('transcriptionGeminiApiKey', transcription.geminiApiKey);
+    openaiKeyList.setKeys(transcription.openaiApiKey);
+    geminiKeyList.setKeys(transcription.geminiApiKey);
     setValue('transcriptionOpenaiModel', transcription.openaiModel || 'gpt-4o-transcribe-diarize');
     setValue('transcriptionGeminiModel', transcription.geminiModel || 'gemini-3.5-flash');
 }
@@ -157,8 +176,8 @@ function buildConfigFromForm() {
     transcription.provider = input('transcriptionProvider').value.trim() || 'openai';
     transcription.language = input('transcriptionLanguage').value.trim() || 'ja';
     transcription.model = input('transcriptionModel').value.trim();
-    transcription.openaiApiKey = input('transcriptionOpenaiApiKey').value;
-    transcription.geminiApiKey = input('transcriptionGeminiApiKey').value;
+    transcription.openaiApiKey = keysForConfig(openaiKeyList.getKeys());
+    transcription.geminiApiKey = keysForConfig(geminiKeyList.getKeys());
     transcription.openaiModel = input('transcriptionOpenaiModel').value.trim() || 'gpt-4o-transcribe-diarize';
     transcription.geminiModel = input('transcriptionGeminiModel').value.trim() || 'gemini-3.5-flash';
 
@@ -203,6 +222,9 @@ async function saveConfig() {
         const config = buildConfigFromForm();
         const result = await window.electronAPI.saveConfigFromEditor(config);
         loadedConfig = result.config || config;
+        // 空の行と重複を除いた、保存したとおりの並びに直す。
+        openaiKeyList.setKeys(openaiKeyList.getKeys());
+        geminiKeyList.setKeys(geminiKeyList.getKeys());
         byId('configPath').textContent = result.configPath || '(未決定)';
         status('保存しました。', 'ok');
     } catch (err) {

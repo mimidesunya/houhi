@@ -161,6 +161,69 @@
             line-height: 1.35;
         }
 
+        /* APIキーの一覧（api_key_list.ts）。上から順に使う。 */
+        .api-key-list,
+        .api-key-rows {
+            display: grid;
+            gap: 6px;
+        }
+
+        .api-key-row {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 8px;
+            align-items: center;
+        }
+
+        .api-key-row > input:only-child {
+            grid-column: 1 / -1;
+        }
+
+        .api-key-list.is-multiple .api-key-row {
+            grid-template-columns: 74px minmax(0, 1fr) 46px auto;
+        }
+
+        .api-key-rank,
+        .api-key-tail {
+            color: var(--muted);
+            font-size: 0.78rem;
+            white-space: nowrap;
+        }
+
+        .api-key-tail {
+            font-family: Consolas, monospace;
+        }
+
+        .api-key-row:first-child .api-key-rank {
+            color: var(--accent);
+            font-weight: 600;
+        }
+
+        .api-key-actions {
+            display: flex;
+            gap: 4px;
+        }
+
+        .api-key-list button {
+            padding: 6px 10px;
+            font-size: 0.8rem;
+        }
+
+        .api-key-list button:disabled {
+            opacity: 0.3;
+            cursor: default;
+        }
+
+        .api-key-add {
+            justify-self: start;
+        }
+
+        .field-label {
+            color: var(--muted);
+            font-size: 0.76rem;
+            margin-bottom: 5px;
+        }
+
         .switch-field {
             display: flex;
             align-items: center;
@@ -421,14 +484,15 @@
                         <label for="transcriptionGeminiModel">Geminiモデル</label>
                         <input id="transcriptionGeminiModel" autocomplete="off">
                     </div>
-                    <div class="field">
-                        <label for="transcriptionOpenaiApiKey">OpenAI APIキー</label>
-                        <input id="transcriptionOpenaiApiKey" type="password" autocomplete="off" placeholder="空欄なら OPENAI_API_KEY">
+                    <div class="field full">
+                        <div class="field-label">OpenAI APIキー</div>
+                        <div id="transcriptionOpenaiApiKeys" role="group" aria-label="OpenAI APIキー" data-placeholder="空欄なら OPENAI_API_KEY"></div>
                     </div>
-                    <div class="field">
-                        <label for="transcriptionGeminiApiKey">Gemini APIキー</label>
-                        <input id="transcriptionGeminiApiKey" type="password" autocomplete="off" placeholder="空欄なら GEMINI_API_KEY">
+                    <div class="field full">
+                        <div class="field-label">Gemini APIキー</div>
+                        <div id="transcriptionGeminiApiKeys" role="group" aria-label="Gemini APIキー" data-placeholder="空欄なら GEMINI_API_KEY"></div>
                     </div>
+                    <p class="note">APIキーは「キーを追加」で予備も登録できます。上のキーから順に使い、クレジット切れや無効で使えなくなったら次のキーに替えて続けます。順番は ▲▼ で入れ替えられます。</p>
                     <p class="note">Gemini API の無料枠では、送った音声や文が Google の製品の改善に使われ、人が読むこともあります。裁判の書類や当事者の録音を扱うときは、Google AI Studio で課金（Cloud Billing）を有効にしたプロジェクトのキーを使ってください。課金を有効にしたキーの入力は、製品の改善には使われません。</p>
                 </div>
             </section>
@@ -444,6 +508,7 @@
     <script>
         window.exports = window.exports || {};
     </script>
+    <script src="api_key_list.js"></script>
     <script src="settings_renderer.js"></script>
 </body>
 

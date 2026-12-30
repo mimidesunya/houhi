@@ -26,10 +26,6 @@
     "src/**/*.d.ts"
   ],
   "exclude": [
-    "node_modules",
-    "bin",
-    "output",
-    "instructions",
-    "platforms/windows/launcher"
+    "node_modules"
   ]
 }

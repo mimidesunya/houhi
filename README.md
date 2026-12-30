@@ -220,8 +220,8 @@ sh ./setup.sh
 ```
 
 WSL から `wsl ./setup.sh` を実行した場合、Linux 側で `node` を直接実行できなければ、`setup.sh` が公式配布の Linux 版 Node.js を `.cache/tools/` に自動取得して使います。
-Windows と WSL を行き来する場合、`canvas` などのネイティブ依存は初回実行時にその OS 向けへ自動で `npm rebuild` されます。
-自動判定を使わず常に Windows 側で実行したい場合は、`HOUHI_FORCE_WINDOWS_NPM=1 wsl ./setup.sh` を使ってください。
+Windows と WSL を行き来する場合、`@napi-rs/canvas` などのネイティブ依存は初回実行時にその OS 向けへ自動で `npm rebuild` されます。
+自動判定を使わず常に Windows 側で実行したい場合は、`wsl HOUHI_FORCE_WINDOWS_NPM=1 ./setup.sh` を使ってください（変数は `wsl` の後ろに書きます。前に書くと WSL の中へ渡りません）。
 WSL の Windows interop が無効な環境では、PowerShell で `.\setup.cmd` を直接実行してください。
 
 ### 設定ファイル
@@ -276,7 +276,7 @@ GUI のツール一覧にある設定ボタンから `config.json` を編集で�
 ```
 
 OCR 用の AI / `ndlocr-lite` 設定は `houhi` ではなく [`mimi-ocr`](https://github.com/mimidesunya/mimi-ocr) 側の `config.json` で管理します。
-音声反訳を使う場合は、`transcription.openaiApiKey` または環境変数 `OPENAI_API_KEY`、Geminiの場合は `transcription.geminiApiKey` または `GEMINI_API_KEY` を設定してください。
+音声反訳を使う場合は、`transcription.openaiApiKey` または環境変数 `OPENAI_API_KEY`、Geminiの場合は `transcription.geminiApiKey` または `GEMINI_API_KEY` を設定してください。APIキーは複数登録でき、クレジット切れや無効で使えなくなると次のキーへ替えて続けます。GUIの設定画面では「キーを追加」で登録し、▲▼ で順番を入れ替えます。`config.json` に直接書くときは `["キー1", "キー2"]` のような配列にします。
 FAX送信を使う場合は、`mail` と `mfax` の設定が必要です。`mfax.fromAddress` が空の場合は `mail.user` を送信元として使います。
 
 PDF作成ツールの既定エンジンは Chrome です。CLI の `--pdf-engine=copper` または GUI の「PDFエンジン」から Copper PDF に切り替えられます。Chrome を自動検出できない場合は `pdf.chromePath` に実行ファイルのパスを設定してください。CLI は既定では作成した PDF を開きません。開くときは `--open` を付けます。GUI の `PDF作成` は作成後に PDF を開きます。
@@ -330,7 +330,6 @@ npm run build:launcher
 ```text
 .
 ├── bin/houhi.exe               # 開発用起動ランチャー
-├── copper_drivers/             # Copper PDF用ドライバ
 ├── docs/                       # 補足ドキュメント
 │   ├── ツール詳細.md            # 各ツールの詳細説明（自動生成）
 │   ├── Markdown仕様書.md       # Markdown拡張書式の仕様

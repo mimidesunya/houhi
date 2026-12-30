@@ -68,11 +68,16 @@ const courtCheckSummary = document.getElementById('courtCheckSummary') as HTMLEl
 const courtCheckList = document.getElementById('courtCheckList') as HTMLElement | null;
 
 let renderSeq = 0;
+// 入力がプレビューより新しいとき true（印刷の前に組み直す）
+let previewDirty = false;
+// いちばん新しい組版。組み終えたら true、失敗したか、次の組版に追い越されたら false
+let latestRender: Promise<boolean> = Promise.resolve(false);
 let courtCheckTimer = 0;
 let courtCheckIssues: CourtCheckIssue[] = [];
 
 // プレビューと印刷の字形を Windows・Mac で同じにするため、Noto Serif JP を Web フォントで読み込む。
-// 読み込めないとき（オフラインなど）は、端末の明朝体で組む
+// 読み込めないとき（オフラインなど）は、端末の明朝体で組む。
+// プレビューの link には data-pagedjs-ignore を付ける（付けないと paged.js がこの CSS を取りに行き、取れないと組版ごと失敗する）
 const PREVIEW_FONT_FAMILY = '"Noto Serif JP", "NotoSerifJP-Regular", "MS Mincho", "Hiragino Mincho ProN", serif';
 const PREVIEW_FONT_STYLESHEET = 'https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;700&display=block';
 const PREVIEW_FONT_TIMEOUT_MS = 15000;
@@ -477,7 +482,7 @@ function buildPreviewDocument(markdown: string) {
   <base href="${baseHref}">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="${PREVIEW_FONT_STYLESHEET}">
+  <link rel="stylesheet" href="${PREVIEW_FONT_STYLESHEET}" data-pagedjs-ignore>
   <link rel="stylesheet" href="court.css">
   <style>
     html, body { background: #fff; }
@@ -729,11 +734,17 @@ function updatePreviewSize(frameDocument: Document) {
     applyPreviewZoom();
 }
 
-async function renderPreviewNow() {
+function renderPreviewNow() {
+    latestRender = renderPreview();
+    return latestRender;
+}
+
+async function renderPreview(): Promise<boolean> {
     const seq = ++renderSeq;
     normalizeEditorMarkdownForRender();
     runCourtCheck();
     const markdown = editor.value.trim() ? editor.value : DEFAULT_MARKDOWN;
+    previewDirty = false;
     setStatus('組版中...');
     renderButton.disabled = true;
     resetPreviewZoom();
@@ -741,20 +752,21 @@ async function renderPreviewNow() {
     const loaded = waitForFrameLoad(previewFrame);
     previewFrame.srcdoc = buildPreviewDocument(markdown);
     await loaded;
-    if (seq !== renderSeq) return;
+    if (seq !== renderSeq) return false;
 
     const frameWindow = previewFrame.contentWindow;
     const frameDocument = previewFrame.contentDocument;
     if (!frameWindow || !frameDocument) {
+        previewDirty = true;
         setStatus('プレビューを作成できませんでした。');
-        return;
+        return false;
     }
 
     try {
         await waitForPaged(frameWindow);
         await waitForImages(frameDocument);
         const webFontLoaded = await loadPreviewFonts(frameDocument);
-        if (seq !== renderSeq) return;
+        if (seq !== renderSeq) return false;
         if (frameDocument.fonts && frameDocument.fonts.ready) {
             await frameDocument.fonts.ready;
         }
@@ -762,22 +774,47 @@ async function renderPreviewNow() {
         prepareChromeToc(frameDocument);
         registerPagedTableHandlers(frameWindow);
         await (frameWindow as any).PagedPolyfill.preview();
+        if (seq !== renderSeq) return false;
         fillChromeTocPageNumbers(frameDocument);
         applyManualPageNumbers(frameDocument);
         showPagedOverflow(frameDocument);
         updatePreviewSize(frameDocument);
         setStatus(webFontLoaded ? 'プレビュー更新済み' : 'プレビュー更新済み（Webフォントを読み込めず、端末の明朝体で組みました）');
+        return true;
     } catch (err) {
         console.error(err);
+        // 組めなかったので、印刷の前にもう一度組む
+        previewDirty = true;
         setStatus(err instanceof Error ? err.message : 'プレビュー作成中にエラーが発生しました。');
+        return false;
     } finally {
         renderButton.disabled = false;
     }
 }
 
 function markPreviewDirty() {
+    previewDirty = true;
     setStatus('未更新');
     scheduleCourtCheck();
+}
+
+/**
+ * プレビューを今の入力に合わせる。入力が変わっていれば組み直し、組んでいる途中なら終わるのを待つ。
+ * 今の入力で組めていれば true を返す。
+ */
+async function ensurePreviewIsCurrent() {
+    for (;;) {
+        if (previewDirty) {
+            renderPreviewNow();
+        }
+        const render = latestRender;
+        const ok = await render;
+        // 待つあいだに次の組版が始まったか、入力が変わったら、やり直す
+        if (render !== latestRender || (ok && previewDirty)) {
+            continue;
+        }
+        return ok;
+    }
 }
 
 /**
@@ -1008,6 +1045,8 @@ fileInput.addEventListener('change', () => {
     if (file) {
         loadMarkdownFile(file, (file as any).webkitRelativePath || file.name);
     }
+    // 同じファイルを選び直しても change が起きるよう、選択を空に戻す
+    fileInput.value = '';
 });
 
 assetDropZone.addEventListener('dragover', event => {
@@ -1082,13 +1121,27 @@ function confirmPrintAfterCheck() {
     return window.confirm(`提出前チェックで${issues.length}件の確認事項が見つかりました。\n\n${shown.join('\n')}\n\nこのまま印刷・PDF保存しますか。`);
 }
 
-printButton.addEventListener('click', () => {
-    const frameWindow = previewFrame.contentWindow;
-    if (!frameWindow) return;
+printButton.addEventListener('click', async () => {
     if (!confirmPrintAfterCheck()) {
         setStatus('印刷を取りやめました。提出前チェックの項目を確かめてください。');
         return;
     }
+
+    // 入力を変えたあと「更新」を押さずに印刷すると、古いプレビューが刷られる。先に今の入力で組む
+    printButton.disabled = true;
+    let current = false;
+    try {
+        current = await ensurePreviewIsCurrent();
+    } finally {
+        printButton.disabled = false;
+    }
+    if (!current) {
+        setStatus(`${statusText.textContent || 'プレビューを作成できませんでした。'} 印刷は取りやめました。`);
+        return;
+    }
+
+    const frameWindow = previewFrame.contentWindow;
+    if (!frameWindow) return;
 
     const title = getCurrentPdfDocumentTitle();
     const oldTitle = document.title;

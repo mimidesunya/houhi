@@ -31,8 +31,8 @@
  *   かかる。「品名」の語は封筒に印字されているので書かない。省略時の品名は「書類」
  *
  * 使い方:
- *   node src/address_label.js [--pdf-engine=copper|chrome] [--separate] <宛先.vcf...>
- *   node src/address_label.js --chrome <宛先.vcf>
+ *   node dist/src/address_label.js [--pdf-engine=copper|chrome] [--separate] <宛先.vcf...>
+ *   node dist/src/address_label.js --chrome <宛先.vcf>
  *
  * 以前の `--label-layout=letterpack` はそのまま受け付けます（付けなくても同じ）。`--label-layout=ordinary`
  * （普通郵便）を指定すると、廃止した旨を標準エラーに出し、レターパックの配置で作ります。
@@ -127,8 +127,8 @@ const LABEL_BLOCK_METRICS: Record<'to' | 'from', LabelBlockMetrics> = {
 };
 
 function printUsage() {
-    console.log('使い方: node src/address_label.js [--pdf-engine=copper|chrome] [--separate] <宛先.vcf...>');
-    console.log('       node src/address_label.js --chrome <宛先.vcf>');
+    console.log('使い方: node dist/src/address_label.js [--pdf-engine=copper|chrome] [--separate] <宛先.vcf...>');
+    console.log('       node dist/src/address_label.js --chrome <宛先.vcf>');
     console.log('ラベルはレターパックの配置で作ります。破線で切れば定形郵便の封筒にも貼れます。');
     console.log('PDF は既定で Copper で組みます（--copper を付けても同じ）。');
     console.log(`差出人は宛先ファイルと同じディレクトリの ${SENDER_VCARD_FILE_NAME} を読み込みます。`);

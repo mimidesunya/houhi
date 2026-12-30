@@ -235,7 +235,8 @@ function main() {
 
     const result = childProcess.spawnSync(process.execPath, [path.join(__dirname, 'package_windows_release.js')], {
         cwd: repoRoot,
-        env: { ...process.env, HOUHI_RELEASE_TIMESTAMP: releaseTimestamp },
+        // ZIP は、下で PDF.js の資産を足してから1回だけ作る
+        env: { ...process.env, HOUHI_RELEASE_TIMESTAMP: releaseTimestamp, HOUHI_RELEASE_SKIP_ZIP: '1' },
         stdio: 'inherit',
         windowsHide: true,
         shell: false,

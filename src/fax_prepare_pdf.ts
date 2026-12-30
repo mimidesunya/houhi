@@ -23,8 +23,8 @@
  *   Floyd-Steinberg ディザリングを適用して階調を保持します。
  *
  * 使い方:
- *   node src/fax_prepare_pdf.js <PDFファイルパス...> [--dpi 200] [--threshold 170]
- *   node src/fax_prepare_pdf.js <PDFファイルパス...> --auto [--dpi 200]
+ *   node dist/src/fax_prepare_pdf.js <PDFファイルパス...> [--dpi 200] [--threshold 170]
+ *   node dist/src/fax_prepare_pdf.js <PDFファイルパス...> --auto [--dpi 200]
  */
 const fs = require('fs');
 const path = require('path');
@@ -94,6 +94,15 @@ class SafeCanvasFactory {
     }
 }
 
+/**
+ * 朱肉の印影などの赤か。輝度だけで二値化すると白く飛ぶので、赤い画素は黒にする。
+ * 赤が緑と青のどちらよりも十分に強い画素だけを赤とみなす。緑も強い黄色のマーカーや、
+ * 黄ばんだ紙の地は赤にしない（src/web/fax.ts と同じ式）。
+ */
+function isRedInkPixel(red, green, blue) {
+    return (red - Math.max(green, blue)) > 30 && red > 60;
+}
+
 function computeLuminanceData(imageData, width, height) {
     const pixels = imageData.data;
     const totalPixels = width * height;
@@ -105,7 +114,7 @@ function computeLuminanceData(imageData, width, height) {
         const p = i * 4;
         const r = pixels[p], g = pixels[p + 1], b = pixels[p + 2];
 
-        if ((r - Math.min(g, b)) > 30 && r > 60) {
+        if (isRedInkPixel(r, g, b)) {
             isRedInk[i] = 1;
         }
 
@@ -302,8 +311,8 @@ function toFaxBinary(imageData, threshold) {
         const green = pixels[position + 1];
         const blue = pixels[position + 2];
 
-        // 赤色検出: R成分がG/Bより十分に高いピクセルは印影とみなし黒にする
-        const isRedInk = (red - Math.min(green, blue)) > 30 && red > 60;
+        // 赤い画素は印影とみなし黒にする
+        const isRedInk = isRedInkPixel(red, green, blue);
         const luminance = 0.299 * red + 0.587 * green + 0.114 * blue;
         const binary = isRedInk ? 0 : (luminance >= threshold ? 255 : 0);
 
@@ -317,6 +326,7 @@ function toFaxBinary(imageData, threshold) {
 // module.exports for testing
 if (typeof module !== 'undefined') {
     module.exports = {
+        isRedInkPixel,
         computeLuminanceData,
         otsuThreshold,
         detectPhotoContent,
@@ -423,12 +433,12 @@ async function main() {
         options = parseArgs(process.argv.slice(2));
     } catch (error) {
         console.error(`引数エラー: ${error.message}`);
-        console.error('使い方: node src/fax_prepare_pdf.js <PDFファイル...> [--dpi 200] [--threshold 170] [--auto]');
+        console.error('使い方: node dist/src/fax_prepare_pdf.js <PDFファイル...> [--dpi 200] [--threshold 170] [--auto]');
         process.exit(1);
     }
 
     if (options.inputFiles.length === 0) {
-        console.error('使い方: node src/fax_prepare_pdf.js <PDFファイル...> [--dpi 200] [--threshold 170] [--auto]');
+        console.error('使い方: node dist/src/fax_prepare_pdf.js <PDFファイル...> [--dpi 200] [--threshold 170] [--auto]');
         process.exit(1);
     }
 

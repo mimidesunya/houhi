@@ -2,11 +2,15 @@
  * 音声ファイルを Markdown に変換します。
  *
  * 使い方:
- *   node src/transcribe_audio.js [--target=general|houhi] [--provider=openai|gemini] [--model=MODEL] <音声ファイル...>
+ *   node dist/src/transcribe_audio.js [--target=general|houhi] [--provider=openai|gemini] [--model=MODEL] <音声ファイル...>
+ *
+ * - API キーは、カンマ・空白・改行で区切って複数書けます。クレジット切れや無効で使えなくなったら、次のキーへ替えて続けます。
+ * - 1件でも処理できなかった入力があれば、終了コード 1 で終わります。
  */
 const fs = require('fs');
 const path = require('path');
 const { loadConfig } = require('./lib/config_loader');
+const { ApiKeyChain, firstConfiguredApiKeys, withApiKeyFallback, describeApiKeyFailure, httpError, maskApiKeys } = require('./lib/api_keys');
 
 const SUPPORTED_AUDIO_EXTENSIONS = new Set([
     '.mp3',
@@ -40,8 +44,9 @@ type TranscriptionOptions = {
     model?: string;
     language: string;
     target: string;
-    openaiApiKey?: string;
-    geminiApiKey?: string;
+    // 予備を含むキーの並び。1回の実行の中では、使えなくなったキーへ戻らない
+    openaiKeys: any;
+    geminiKeys: any;
 };
 
 function isSupportedAudioPath(filePath: string) {
@@ -86,8 +91,11 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
         model: String(cliOptions.model || transcription.model || providerModel || '').trim() || undefined,
         language,
         target,
-        openaiApiKey: transcription.openaiApiKey || config.openai?.apiKey || process.env.OPENAI_API_KEY,
-        geminiApiKey: transcription.geminiApiKey || config.gemini?.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY,
+        // キーの置き場所は今までと同じ順に見る。1つの置き場所に複数のキーを書いておける
+        openaiKeys: new ApiKeyChain('openai', firstConfiguredApiKeys(
+            transcription.openaiApiKey, config.openai?.apiKey, process.env.OPENAI_API_KEY)),
+        geminiKeys: new ApiKeyChain('gemini', firstConfiguredApiKeys(
+            transcription.geminiApiKey, config.gemini?.apiKey, process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY)),
     };
 }
 
@@ -282,13 +290,14 @@ function normalizeTranscriptItems(raw: any): TranscriptItem[] {
                     : [];
 
     const items = source
-        .map((item: any, index: number) => {
+        .map((item: any) => {
             const text = String(item?.text || item?.content || item?.utterance || '').trim();
             if (!text) {
                 return null;
             }
             return {
-                speaker: normalizeSpeaker(item?.speaker || item?.speaker_label || item?.speakerLabel || item?.role, `話者${index + 1}`),
+                // 話者が書いていない発言に、番号を作って割り当てない
+                speaker: normalizeSpeaker(item?.speaker || item?.speaker_label || item?.speakerLabel || item?.role, '不明'),
                 time: String(item?.time || item?.timestamp || secondsToTimestamp(item?.start || item?.start_time || item?.startTime) || '').trim(),
                 text,
             };
@@ -298,38 +307,59 @@ function normalizeTranscriptItems(raw: any): TranscriptItem[] {
     return items as TranscriptItem[];
 }
 
+/**
+ * 「山田：はい」のような行を話者と発言に分ける。話者の書いていない行は null。
+ * 「集合は10:30で」の時刻のコロンや、文の途中のコロンは話者名と取り違えない。
+ */
+function splitSpeakerLine(line: string) {
+    const match = line.match(/^([^:：]{1,24})[:：](\s*)(.+)$/);
+    if (!match) {
+        return null;
+    }
+    const label = match[1].trim();
+    if (!label || /[。、，．？！?!「」]/.test(label)) {
+        return null;
+    }
+    const isNumberedSpeaker = /^(?:話者|speaker)[\s_-]*[\d０-９]+$/i.test(label);
+    if (!isNumberedSpeaker && match[2] === '' && /[\d０-９]$/.test(label) && /^[\d０-９]{2}/.test(match[3])) {
+        return null;
+    }
+    return { speaker: label, text: match[3].trim() };
+}
+
 function parsePlainTranscript(text: string): TranscriptItem[] {
     const cleaned = stripCodeFence(text);
-    const lines = cleaned
-        .split(/\r?\n/)
-        .map(line => line.trim())
-        .filter(Boolean);
-
     const parsed: TranscriptItem[] = [];
-    for (const line of lines) {
-        const match = line.match(/^(?:\[(?<time1>\d{1,2}:\d{2}(?::\d{2})?)\]\s*)?(?<speaker>[^:：]{1,24})[:：]\s*(?<text>.+)$/);
-        if (match?.groups?.text) {
-            parsed.push({
-                speaker: normalizeSpeaker(match.groups.speaker, '不明'),
-                time: match.groups.time1 || '',
-                text: match.groups.text.trim(),
-            });
+    // 同じ段落（空行で区切られていない行）が続いているか
+    let inParagraph = false;
+
+    for (const rawLine of cleaned.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) {
+            inParagraph = false;
+            continue;
         }
+
+        const timeMatch = line.match(/^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.*)$/);
+        const body = timeMatch ? timeMatch[2] : line;
+        const speakerLine = splitSpeakerLine(body);
+        if (speakerLine) {
+            parsed.push({
+                speaker: normalizeSpeaker(speakerLine.speaker, '不明'),
+                time: timeMatch ? timeMatch[1] : '',
+                text: speakerLine.text,
+            });
+        } else if (inParagraph && !timeMatch && parsed.length > 0) {
+            // 話者の書いていない行は捨てずに、前の発言の続きとして残す
+            parsed[parsed.length - 1].text += ` ${body}`;
+        } else if (body) {
+            // 話者が分からない発言に、話者1・話者2 を作って割り当てない
+            parsed.push({ speaker: '不明', time: timeMatch ? timeMatch[1] : '', text: body });
+        }
+        inParagraph = true;
     }
 
-    if (parsed.length > 0) {
-        return parsed;
-    }
-
-    return cleaned
-        .split(/\n{2,}/)
-        .map(part => part.trim())
-        .filter(Boolean)
-        .map((part, index) => ({
-            speaker: index % 2 === 0 ? '話者1' : '話者2',
-            time: '',
-            text: part.replace(/\s+/g, ' '),
-        }));
+    return parsed;
 }
 
 function parseTranscriptResponse(text: string): TranscriptItem[] {
@@ -440,8 +470,15 @@ function buildGeneralTranscriptMarkdown(filePath: string, items: TranscriptItem[
     ].filter(line => line !== '').join('\n');
 }
 
+/**
+ * API の失敗を、状態コードつきの Error にする。応答にキーが写っていても、メッセージには出さない。
+ */
+function apiError(label: string, status: number, body: string, apiKey: string) {
+    return httpError(`${label}: ${status} ${maskApiKeys(body, [apiKey])}`, status);
+}
+
 async function transcribeWithOpenAI(filePath: string, options: TranscriptionOptions) {
-    if (!options.openaiApiKey) {
+    if (!options.openaiKeys?.size) {
         throw new Error('OpenAI APIキーがありません。config.json の transcription.openaiApiKey または OPENAI_API_KEY を設定してください。');
     }
 
@@ -451,31 +488,35 @@ async function transcribeWithOpenAI(filePath: string, options: TranscriptionOpti
         throw new Error('OpenAI Transcription API の音声ファイル上限 25MB を超えています。短く分割するか Gemini を使ってください。');
     }
 
-    const form = new FormData();
     const buffer = fs.readFileSync(filePath);
-    form.append('file', new Blob([buffer], { type: getMimeType(filePath) }), path.basename(filePath));
-    form.append('model', model);
-    form.append('language', options.language);
-    if (model.includes('diarize')) {
-        form.append('response_format', 'diarized_json');
-        form.append('chunking_strategy', 'auto');
-    } else {
-        form.append('response_format', 'json');
-        form.append('prompt', buildTranscriptPrompt(path.basename(filePath), options.language, options.target));
-    }
+    // キーが使えなければ、予備のキーで同じ依頼を送り直す
+    const body: string = await withApiKeyFallback(options.openaiKeys, async (apiKey: string) => {
+        const form = new FormData();
+        form.append('file', new Blob([buffer], { type: getMimeType(filePath) }), path.basename(filePath));
+        form.append('model', model);
+        form.append('language', options.language);
+        if (model.includes('diarize')) {
+            form.append('response_format', 'diarized_json');
+            form.append('chunking_strategy', 'auto');
+        } else {
+            form.append('response_format', 'json');
+            form.append('prompt', buildTranscriptPrompt(path.basename(filePath), options.language, options.target));
+        }
 
-    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: {
-            Authorization: `Bearer ${options.openaiApiKey}`,
-        },
-        body: form as any,
+        const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${apiKey}`,
+            },
+            body: form as any,
+        });
+
+        const responseBody = await response.text();
+        if (!response.ok) {
+            throw apiError('OpenAI transcription failed', response.status, responseBody, apiKey);
+        }
+        return responseBody;
     });
-
-    const body = await response.text();
-    if (!response.ok) {
-        throw new Error(`OpenAI transcription failed: ${response.status} ${body}`);
-    }
 
     const parsed = JSON.parse(body);
     const items = normalizeTranscriptItems(parsed);
@@ -487,39 +528,44 @@ async function transcribeWithOpenAI(filePath: string, options: TranscriptionOpti
 }
 
 async function transcribeWithGemini(filePath: string, options: TranscriptionOptions) {
-    if (!options.geminiApiKey) {
+    if (!options.geminiKeys?.size) {
         throw new Error('Gemini APIキーがありません。config.json の transcription.geminiApiKey または GEMINI_API_KEY を設定してください。');
     }
 
     const model = options.model || DEFAULT_GEMINI_MODEL;
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(options.geminiApiKey)}`;
-    const audioPart = await buildGeminiAudioPart(filePath, options.geminiApiKey);
-    const request = {
-        contents: [
-            {
-                role: 'user',
-                parts: [
-                    { text: buildTranscriptPrompt(path.basename(filePath), options.language, options.target) },
-                    audioPart,
-                ],
+    // キーは URL に付けず、ヘッダーで送る（URL はログや中継の記録に残りやすい）
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    // アップロードした音声はキーのプロジェクトに付くので、キーを替えたら音声の用意からやり直す
+    const body: string = await withApiKeyFallback(options.geminiKeys, async (apiKey: string) => {
+        const audioPart = await buildGeminiAudioPart(filePath, apiKey);
+        const request = {
+            contents: [
+                {
+                    role: 'user',
+                    parts: [
+                        { text: buildTranscriptPrompt(path.basename(filePath), options.language, options.target) },
+                        audioPart,
+                    ],
+                },
+            ],
+            generationConfig: {
+                temperature: 0.1,
+                responseMimeType: 'application/json',
             },
-        ],
-        generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-        },
-    };
+        };
 
-    const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(request),
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify(request),
+        });
+
+        const responseBody = await response.text();
+        if (!response.ok) {
+            throw apiError('Gemini transcription failed', response.status, responseBody, apiKey);
+        }
+        return responseBody;
     });
-
-    const body = await response.text();
-    if (!response.ok) {
-        throw new Error(`Gemini transcription failed: ${response.status} ${body}`);
-    }
 
     const parsed = JSON.parse(body);
     const text = parsed?.candidates?.[0]?.content?.parts?.map((part: any) => part.text || '').join('') || '';
@@ -533,10 +579,11 @@ async function transcribeWithGemini(filePath: string, options: TranscriptionOpti
 async function uploadGeminiFile(filePath: string, apiKey: string) {
     const mimeType = getMimeType(filePath);
     const fileSize = fs.statSync(filePath).size;
-    const startResponse = await fetch(`https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`, {
+    const startResponse = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
             'X-Goog-Upload-Protocol': 'resumable',
             'X-Goog-Upload-Command': 'start',
             'X-Goog-Upload-Header-Content-Length': String(fileSize),
@@ -551,7 +598,7 @@ async function uploadGeminiFile(filePath: string, apiKey: string) {
 
     const startBody = await startResponse.text();
     if (!startResponse.ok) {
-        throw new Error(`Gemini file upload start failed: ${startResponse.status} ${startBody}`);
+        throw apiError('Gemini file upload start failed', startResponse.status, startBody, apiKey);
     }
 
     const uploadUrl = startResponse.headers.get('x-goog-upload-url');
@@ -571,7 +618,7 @@ async function uploadGeminiFile(filePath: string, apiKey: string) {
 
     const uploadBody = await uploadResponse.text();
     if (!uploadResponse.ok) {
-        throw new Error(`Gemini file upload failed: ${uploadResponse.status} ${uploadBody}`);
+        throw apiError('Gemini file upload failed', uploadResponse.status, uploadBody, apiKey);
     }
 
     const parsed = JSON.parse(uploadBody);
@@ -629,11 +676,14 @@ function printUsage() {
     console.log('-------------------------------------------------------');
 }
 
-async function main() {
-    const { options: cliOptions, files } = parseArgs(process.argv.slice(2));
+/**
+ * 入力を順に音声認識する。処理できなかった入力の数を返す。
+ */
+async function main(argv: string[] = process.argv.slice(2)) {
+    const { options: cliOptions, files } = parseArgs(argv);
     if (cliOptions.help || files.length === 0) {
         printUsage();
-        return;
+        return 0;
     }
 
     const options = normalizeOptions(cliOptions);
@@ -641,29 +691,56 @@ async function main() {
     console.log(`[情報] 反訳プロバイダー: ${options.provider}`);
     console.log(`[情報] モデル: ${model}`);
     console.log(`[情報] 出力形式: ${options.target === 'general' ? '一般' : '法匪'}`);
+    const keys = options.provider === 'gemini' ? options.geminiKeys : options.openaiKeys;
+    if (keys.size > 1) {
+        console.log(`[情報] APIキー: ${keys.size} 本（使えなくなったら次のキーへ替えます）`);
+    }
 
-    for (const inputPath of files) {
-        const filePath = path.resolve(inputPath);
+    // 処理できなかった入力の数。1件でもあれば終了コードで知らせる
+    let failedCount = 0;
+    for (let i = 0; i < files.length; i++) {
+        const filePath = path.resolve(files[i]);
         if (!fs.existsSync(filePath)) {
             console.error(`[エラー] ファイルが見つかりません: ${filePath}`);
+            failedCount++;
             continue;
         }
         if (!isSupportedAudioPath(filePath)) {
             console.error(`[エラー] 未対応の音声形式です: ${path.basename(filePath)}`);
+            failedCount++;
             continue;
         }
 
         console.log(`[開始] ${path.basename(filePath)} を音声認識します`);
-        const result = await transcribeAudio(filePath, { ...options, model });
-        const markdown = buildTranscriptMarkdown(filePath, result.items, result.overview, options.target);
-        const outputPath = outputPathForAudio(filePath, result.items, result.overview, options.target);
-        fs.writeFileSync(outputPath, markdown, 'utf-8');
-        console.log(`[成功] ${outputPath} に保存しました`);
+        try {
+            const result = await transcribeAudio(filePath, { ...options, model });
+            const markdown = buildTranscriptMarkdown(filePath, result.items, result.overview, options.target);
+            const outputPath = outputPathForAudio(filePath, result.items, result.overview, options.target);
+            fs.writeFileSync(outputPath, markdown, 'utf-8');
+            console.log(`[成功] ${outputPath} に保存しました`);
+        } catch (err) {
+            console.error(`[エラー] ${path.basename(filePath)}: ${err instanceof Error ? err.message : String(err)}`);
+            failedCount++;
+            // 使えるキーが残っていなければ、残りの入力も同じ失敗になるので止める
+            if (describeApiKeyFailure(err) || keys.size === 0) {
+                failedCount += files.length - i - 1;
+                break;
+            }
+        }
     }
+
+    if (failedCount > 0) {
+        console.error(`[エラー] ${failedCount} 件の入力を処理できませんでした。`);
+    }
+    return failedCount;
 }
 
 if (require.main === module) {
-    main().catch(err => {
+    main().then(failedCount => {
+        if (failedCount > 0) {
+            process.exitCode = 1;
+        }
+    }).catch(err => {
         console.error(`[エラー] ${err instanceof Error ? err.message : String(err)}`);
         process.exitCode = 1;
     });
@@ -678,4 +755,6 @@ module.exports = {
     buildHouhiTranscriptMarkdown,
     outputPathForAudio,
     buildTranscriptBaseName,
+    transcribeAudio,
+    main,
 };

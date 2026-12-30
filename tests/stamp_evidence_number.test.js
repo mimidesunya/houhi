@@ -321,6 +321,7 @@ test('stampPdf: normalizes non-A4 PDF pages to A4', async (t) => {
     }
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
     const inputPath = path.join(tempDir, '乙1_test.pdf');
     const outputPath = path.join(tempDir, '乙1_test_stamped.pdf');
 
@@ -386,6 +387,7 @@ test('stampPdf: draws the tab only when asked and never for mints', async (t) =>
 
     const zlib = require('node:zlib');
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-tab-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
     const inputPath = path.join(tempDir, '乙1_test.pdf');
     const sourceDoc = await PDFDocument.create();
     sourceDoc.addPage([595.28, 841.89]);
@@ -465,6 +467,7 @@ test('stampPdf: turns landscape pages to portrait only with the tab', async (t) 
     }
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-landscape-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
     const inputPath = path.join(tempDir, '乙1_test.pdf');
     const sourceDoc = await PDFDocument.create();
     sourceDoc.addPage([841.89, 595.28]);
@@ -487,6 +490,7 @@ test('stampPdf: keeps /Rotate when a non-A4 page is placed on A4', async (t) => 
     }
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-rotate-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
     const inputPath = path.join(tempDir, '乙1_test.pdf');
     const sourceDoc = await PDFDocument.create();
     const page = sourceDoc.addPage([585, 840]);
@@ -524,6 +528,7 @@ test('stampPdf: stamps 参考資料1 on the first page with the band', async (t)
     }
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-sanko-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
     const inputPath = path.join(tempDir, '参考資料1_test.pdf');
     const sourceDoc = await PDFDocument.create();
     sourceDoc.addPage([595.28, 841.89]);
@@ -562,7 +567,14 @@ test('CLI: stamps 参考資料 in number order with the band and the given merge
         return specs.map(([name]) => path.join(dir, name));
     };
 
-    const named = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-cli-'));
+    // 作ったフォルダは試験の後で消す（以前は %TEMP% に残っていた）
+    const makeDir = () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-cli-'));
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        return dir;
+    };
+
+    const named = makeDir();
     const combined = '令和○年（行情）諮問第○号_参考資料.pdf';
     execFileSync(process.execPath, [
         script, '--no-blank-pages', '--combined-name', combined, ...await makeInputs(named),
@@ -578,14 +590,74 @@ test('CLI: stamps 参考資料 in number order with the band and the given merge
     }
 
     // 名前を指定しなければ `_結合_参考資料一式.pdf`。空白頁も今までどおり補う
-    const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-cli-'));
+    const plain = makeDir();
     execFileSync(process.execPath, [script, '--no-tab', ...await makeInputs(plain)], { encoding: 'utf8' });
     const plainMerged = await PDFDocument.load(fs.readFileSync(path.join(plain, 'stamped', '_結合_参考資料一式.pdf')));
     assert.equal(plainMerged.getPageCount(), 7);
 
     // 結合PDFの名前が個別のPDFと同じなら、何も作らずに止める
-    const clash = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-cli-'));
+    const clash = makeDir();
     const clashInputs = await makeInputs(clash);
     assert.throws(() => execFileSync(process.execPath, [script, '--combined-name', '参考資料1_a', ...clashInputs], { stdio: 'pipe' }));
     assert.equal(fs.existsSync(path.join(clash, 'stamped')), false);
+});
+
+test('CLI: a non-numeric --font-size stops before anything is written', () => {
+    const { parseFontSize } = require('../dist/src/stamp_evidence_number.js');
+    assert.equal(parseFontSize('24'), 24);
+    assert.equal(parseFontSize('abc'), null);
+    assert.equal(parseFontSize('0'), null);
+    assert.equal(parseFontSize(undefined), null);
+
+    const { spawnSync } = require('node:child_process');
+    const script = path.join(__dirname, '..', 'dist', 'src', 'stamp_evidence_number.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-cli-'));
+    try {
+        const input = path.join(dir, '甲1_契約書.pdf');
+        fs.writeFileSync(input, '%PDF-1.4\n');
+        // 以前は NaN のまま進み、番号の位置も大きさも NaN になっていた
+        const result = spawnSync(process.execPath, [script, '--font-size', 'abc', input], { encoding: 'utf8' });
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /--font-size には正の数/);
+        assert.equal(fs.existsSync(path.join(dir, 'stamped')), false);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('CLI: a failed file or a run that stamps nothing ends with exit code 1', async (t) => {
+    if (!findJapaneseFont()) {
+        t.skip('Japanese font is not available');
+        return;
+    }
+
+    const { spawnSync } = require('node:child_process');
+    const script = path.join(__dirname, '..', 'dist', 'src', 'stamp_evidence_number.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'houhi-stamp-cli-'));
+    try {
+        const doc = await PDFDocument.create();
+        doc.addPage([595.28, 841.89]);
+        const good = path.join(dir, '甲1_契約書.pdf');
+        fs.writeFileSync(good, await doc.save());
+        const broken = path.join(dir, '甲2_壊れたPDF.pdf');
+        fs.writeFileSync(broken, 'PDF ではない中身');
+        const unnumbered = path.join(dir, 'メモ.pdf');
+        fs.writeFileSync(unnumbered, await doc.save());
+
+        // 1件が壊れていても残りはスタンプし、終了コードで失敗を知らせる（以前は 0 で終わっていた）
+        const mixed = spawnSync(process.execPath, [script, '--no-tab', good, broken], { encoding: 'utf8' });
+        assert.equal(mixed.status, 1, mixed.stdout + mixed.stderr);
+        assert.match(mixed.stdout, /処理完了: 1 成功 \/ 1 エラー/);
+        assert.equal(fs.existsSync(path.join(dir, 'stamped', '甲1_契約書.pdf')), true);
+
+        // 番号のあるファイルが1件もない
+        const nothing = spawnSync(process.execPath, [script, unnumbered], { encoding: 'utf8' });
+        assert.equal(nothing.status, 1, nothing.stdout + nothing.stderr);
+        assert.match(nothing.stderr, /証拠番号のあるファイルが1件もありません/);
+
+        const ok = spawnSync(process.execPath, [script, '--no-tab', good], { encoding: 'utf8' });
+        assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });

@@ -26,8 +26,21 @@ function readKitSources() {
     sample: fs.readFileSync(path.join(baseDir, 'sample.md'), 'utf-8'),
     templates: fs.readdirSync(templatesDir)
       .filter(name => name.endsWith('.md'))
+      .sort()
       .map(name => ({ fileName: name, markdown: fs.readFileSync(path.join(templatesDir, name), 'utf-8') }))
   };
+}
+
+/**
+ * ZIP を書く。中身が今のファイルと同じなら書かない（書き直すと、変わっていなくても更新日時が変わる）
+ */
+function writeIfChanged(filePath, bytes) {
+  const next = Buffer.from(bytes);
+  if (fs.existsSync(filePath) && fs.readFileSync(filePath).equals(next)) {
+    return false;
+  }
+  fs.writeFileSync(filePath, next);
+  return true;
 }
 
 function checkLimits(kit, skillFiles, chatGptFiles) {
@@ -67,7 +80,7 @@ function toZip(zip, files) {
   return zip.buildStoredZip(files.map(file => ({ path: file.path, data: encoder.encode(file.content) })), { date: FIXED_ZIP_DATE });
 }
 
-function buildAiKits({ quiet = false } = {}) {
+function buildAiKits({ quiet = false, outDir = downloadsDir } = {}) {
   const kit = requireTs(path.join(projectRoot, 'src/lib/drafting_kit.ts'));
   const zip = requireTs(path.join(projectRoot, 'src/web/zip.ts'));
   const sources = readKitSources();
@@ -75,9 +88,9 @@ function buildAiKits({ quiet = false } = {}) {
   const chatGptFiles = kit.buildChatGptKitFiles(sources);
   const stats = checkLimits(kit, skillFiles, chatGptFiles);
 
-  fs.mkdirSync(downloadsDir, { recursive: true });
-  fs.writeFileSync(path.join(downloadsDir, SKILL_ZIP), toZip(zip, skillFiles));
-  fs.writeFileSync(path.join(downloadsDir, CHATGPT_ZIP), toZip(zip, chatGptFiles));
+  fs.mkdirSync(outDir, { recursive: true });
+  writeIfChanged(path.join(outDir, SKILL_ZIP), toZip(zip, skillFiles));
+  writeIfChanged(path.join(outDir, CHATGPT_ZIP), toZip(zip, chatGptFiles));
 
   if (!quiet) {
     console.log(`[ai-kits] built web/downloads/${SKILL_ZIP}（${skillFiles.length} ファイル、SKILL.md ${stats.skillLines} 行、説明 ${stats.descriptionLength} 字）`);

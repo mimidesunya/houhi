@@ -272,14 +272,30 @@ export function pageHasContents(page: any) {
  * 非A4ページをA4サイズに中央配置する。元の頁の表示の向き（/Rotate）は保つ。
  */
 export async function ensureA4Pages(pdfBytes: Uint8Array) {
+    return (await placeOnA4(await PDFDocument.load(pdfBytes))) || pdfBytes;
+}
+
+/**
+ * PDF を読み込み、非A4の頁があればA4に載せ直した文書を返す。
+ * 全頁がA4なら、読み込んだ文書をそのまま返す（以前は大きさを調べるためと刷るためとで2回読み込んでいた）。
+ */
+async function loadA4Document(pdfBytes: Uint8Array) {
     const srcDoc = await PDFDocument.load(pdfBytes);
+    const resizedBytes = await placeOnA4(srcDoc);
+    return resizedBytes ? PDFDocument.load(resizedBytes) : srcDoc;
+}
+
+/**
+ * 非A4の頁をA4に載せ直した PDF のバイト列を返す。全頁がA4なら null。
+ */
+async function placeOnA4(srcDoc: any): Promise<Uint8Array | null> {
     const srcPages = srcDoc.getPages();
 
     const needsResize = srcPages.some(page => {
         const { width, height } = page.getSize();
         return !isA4PageSize(width, height);
     });
-    if (!needsResize) return pdfBytes;
+    if (!needsResize) return null;
 
     const newDoc = await PDFDocument.create();
 
@@ -486,8 +502,7 @@ export async function stampPdfBytes(
     const { allPages = false, fontSize = DEFAULT_FONT_SIZE, mints = false, tab = false, tabIndex = 0, tabSteps = DEFAULT_TAB_STEPS } = options;
     const stampText = buildStampText(evidenceNumber, mints);
 
-    const normalizedPdfBytes = await ensureA4Pages(inputBytes);
-    const pdfDoc = await PDFDocument.load(normalizedPdfBytes);
+    const pdfDoc = await loadA4Document(inputBytes);
     const painter = await makePainter(pdfDoc, stampText);
 
     const pages = pdfDoc.getPages();
